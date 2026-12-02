@@ -1,0 +1,12 @@
+[EXE] E:\【01】自研软件\【26-19】本地影视中心\流明盒-v2.1.9-2612020160.exe 57 MB
+[窗口] hwnd=11804004 pid=76716 1936x1119 title='流明盒  v2.1.9 (Build 2612020160)'
+[截图] E:\【01】自研软件\【26-19】本地影视中心\dev\preview\v229\live_main.png 1920x1080
+[日志] 本次新增 13 行
+[日志] 异常行 0
+[自检] 2026-12-02 13:33:23 [INFO] 样式自检 frozen=True dpr=1.000 screen=2560x1440 logical=(2560, 1392) qss=28036 popupRule=True rgbaLeft=0
+[自检] 2026-12-02 13:33:24 [INFO] 样式自检 frozen=True dpr=1.000 screen=2560x1440 logical=(2560, 1392) qss=28036 popupRule=True rgbaLeft=0
+[自检] 2026-12-02 13:33:24 [INFO] 样式自检 frozen=True dpr=1.000 screen=2560x1440 logical=(2560, 1392) qss=28036 popupRule=True rgbaLeft=0
+[预渲染] 2026-12-02 13:33:24 [INFO] [预渲染] 首屏 网格 0 轮 / 队列 4 趟 25 ms
+[预载入] 2026-12-02 13:33:25 [INFO] [预载入] 首屏封面 179 张已排队（4 个页面，79 ms）
+[清理] 残留进程: 无
+OK

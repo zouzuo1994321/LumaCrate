@@ -1,0 +1,31 @@
+[EXE] 流明盒-v2.2.0-2612020161.exe 57 MB
+[窗口] hwnd=6361262 1936x1119 左上=(312,156) title='流明盒  v2.2.0 (Build 2612020161)'
+[动作] 点「全部」
+[截图] a_all_first.png 1920x1080
+[动作] 点「JavLibrary」
+[截图] b_lib_first.png 1920x1080
+[①] 全部 vs JavLibrary 首屏像素差 = 37.1%  （不同 ✔）
+[动作] 回到「全部」并滚一段
+[截图] c_all_scrolled.png 1920x1080
+[动作] 点「JavLibrary」（换页）
+[截图] d_lib_page.png 1920x1080
+[动作] 点回「全部」（应回到刚滚到的位置）
+[截图] e_all_back.png 1920x1080
+[②] 切回「全部」与切走前像素差 = 13.4%（含封面未解完的干扰）
+[截图] f_all_back_late.png 1920x1080
+[②] 封面解完后与切走前像素差 = 13.4%  （位置丢了 ✘）
+[日志] 新增 54 行
+[日志] 异常行 0
+[SCROLL] 2026-12-02 14:32:21 [INFO] SCROLL remember i=0 key=None page=HomeListView bars=[]
+[SCROLL] 2026-12-02 14:32:24 [INFO] SCROLL remember i=1 key=('wall', '全部', '{}', 'random', False, '{}') page=QScrollArea bars=[]
+[SCROLL] 2026-12-02 14:32:27 [INFO] SCROLL remember i=2 key=('wall', 'Javlibrary', '{"library": "Javlibrary"}', 'random', False, '{}') page=QScrollArea bars=[]
+[SCROLL] 2026-12-02 14:32:33 [INFO] SCROLL remember i=3 key=('wall', '全部', '{}', 'random', False, '{}') page=QScrollArea bars=[('QScrollArea', 0, 4320)]
+[SCROLL] 2026-12-02 14:32:35 [INFO] SCROLL remember i=4 key=('wall', 'Javlibrary', '{"library": "Javlibrary"}', 'random', False, '{}') page=QScrollArea bars=[]
+[SCROLL] 2026-12-02 14:32:35 [INFO] SCROLL set want=4320 now=4320 max=1895919 left=6 t=1053263.517
+[SCROLL] 2026-12-02 14:32:35 [INFO] SCROLL set want=4320 now=4320 max=1895919 left=5 t=1053263.547
+[SCROLL] 2026-12-02 14:32:36 [INFO] SCROLL set want=4320 now=4320 max=1895919 left=4 t=1053263.588
+[SCROLL] 2026-12-02 14:32:36 [INFO] SCROLL set want=4320 now=4320 max=1895919 left=3 t=1053263.609
+[SCROLL] 2026-12-02 14:32:36 [INFO] SCROLL set want=4320 now=4320 max=1895919 left=2 t=1053263.652
+[SCROLL] 2026-12-02 14:32:36 [INFO] SCROLL set want=4320 now=4320 max=1895919 left=1 t=1053263.684
+[清理] 残留进程: 无
+OK

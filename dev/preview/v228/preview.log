@@ -1,0 +1,14 @@
+刮削 0. 容器(QWidget) «进阶设置  ▼»
+刮削 1. <spacer>
+折叠体默认可见 = False（期望 False）｜按钮='进阶设置  ▼'
+存图 E:\【01】自研软件\【26-19】本地影视中心\dev\preview\v228\scraper_collapsed.png 1320x960
+展开后：可见=True 按钮='进阶设置  ▲' 配置=True
+存图 E:\【01】自研软件\【26-19】本地影视中心\dev\preview\v228\scraper_expanded.png 1320x960
+标签优化 0. 容器(QWidget) «进阶设置  ▼»
+标签优化 1. <spacer>
+折叠体默认可见 = False（期望 False）｜按钮='进阶设置  ▼'
+存图 E:\【01】自研软件\【26-19】本地影视中心\dev\preview\v228\tagopt_collapsed.png 1320x960
+存图 E:\【01】自研软件\【26-19】本地影视中心\dev\preview\v228\tagopt_expanded.png 1320x960
+NAV_ROW_H=38 rows=9 列表高=356（期望 356）首行 hint=38
+存图 E:\【01】自研软件\【26-19】本地影视中心\dev\preview\v228\personal_nav.png 1320x960
+DONE

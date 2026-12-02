@@ -1,0 +1,32 @@
+== 0163 启动阶段拆解 ==
+  import PySide6                  75.9 ms
+  import 项目模块（db/cfg/…）           82.2 ms
+  QApplication()                  27.5 ms
+  setStyle(Fusion)                 4.9 ms
+  注册中文字体                          20.4 ms
+  config.get_settings()            1.6 ms
+  db.init_db()                     3.4 ms
+  import main_window（最重的模块）      205.4 ms
+  load_style()（解析 style.qss）       1.5 ms
+    ·MainWindow._build_sidebar   268.2 ms
+    ·MainWindow._topbar            2.6 ms
+    ·MainWindow._build           869.9 ms
+    ·MainWindow._backfill_crew     1.5 ms
+    ·MainWindow._refresh_stats    28.5 ms
+    ·MainWindow._view_home        84.2 ms
+    ·MainWindow._start_bg_task     0.0 ms
+    ·MainWindow._apply_appearance    45.9 ms
+  MainWindow() 合计               1041.5 ms
+    ·MainWindow._apply_appearance    70.0 ms
+  show() 首次映射                    279.1 ms
+  prewarm_first_screen()          25.2 ms
+  首帧后续事件（24ms 窗口）                 28.0 ms
+
+  进程到此处合计 1798 ms
+  最大三项：
+    MainWindow() 合计                 1041.5 ms
+      ·MainWindow._build             869.9 ms
+    show() 首次映射                      279.1 ms
+      ·MainWindow._build_sidebar     268.2 ms
+    import main_window（最重的模块）        205.4 ms
+      ·MainWindow._view_home          84.2 ms

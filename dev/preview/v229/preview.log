@@ -1,0 +1,13 @@
+标签优化 0. 容器(QWidget) «进阶设置  ▼»
+标签优化 1. <spacer>
+存图 E:\【01】自研软件\【26-19】本地影视中心\dev\preview\v229\tagopt_collapsed.png 1320x960
+展开后按钮='进阶设置  ▲' 落盘=True
+存图 E:\【01】自研软件\【26-19】本地影视中心\dev\preview\v229\tagopt_expanded.png 1320x960
+NAV_ROW_H=38 行控件高=38 开关=(1020, 6, 46, 26) 行内右下=32/38
+存图 E:\【01】自研软件\【26-19】本地影视中心\dev\preview\v229\personal_nav.png 1320x960
+存图 E:\【01】自研软件\【26-19】本地影视中心\dev\preview\v229\nav_zoom.png 1086x356
+预载入排队 88 ms 待解码=128 缓存=0
+预载入完成 7.1s 缓存=128 待解码=0
+进「全部」400 ms → 首帧仍要现解 0 张（期望 0）
+存图 E:\【01】自研软件\【26-19】本地影视中心\dev\preview\v229\wall_first_screen.png 1920x1080
+DONE
