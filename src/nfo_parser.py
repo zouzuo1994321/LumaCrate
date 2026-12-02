@@ -22,23 +22,32 @@ def _text(el: ET.Element, tag: str) -> Optional[str]:
     return None
 
 
-def _local_image(nfo_dir: str, name: Optional[str]) -> Optional[str]:
-    """把 nfo 里相对路径/URL 的图片解析为本地绝对路径(若存在)。"""
+def _local_image(nfo_dir: str, name: Optional[str], names=None) -> Optional[str]:
+    """把 nfo 里相对路径/URL 的图片解析为本地绝对路径(若存在)。
+
+    v2.1.0（路线 A）：`names` 是扫描器**这一遍已经枚举到的**文件名映射
+    （`{小写文件名: DirEntry}`）。给了就不发 `os.path.exists` —— 这对扫描是决定性的：
+    `parse_movie` 每次都会无条件回退查 `poster.jpg` / `fanart.jpg`，
+    旧实现等于**每条片子固定多付 2~3 次网络往返**（本机 4.9 万片 ≈ 10 万次）。
+    带子目录的相对路径（如 `extrafanart/x.jpg`）无法从扁平名字表判断，仍走磁盘。
+    """
     if not name:
         return None
     if name.startswith("http://") or name.startswith("https://"):
         return name  # 远程图保留 URL
     cand = os.path.join(nfo_dir, name)
+    if names is not None and os.sep not in name and "/" not in name:
+        return cand if name.lower() in names else None
     return cand if os.path.exists(cand) else None
 
 
-def _parse_actors(root: ET.Element, nfo_dir: str):
+def _parse_actors(root: ET.Element, nfo_dir: str, names=None):
     actors = []
     for a in root.findall("actor"):
         name = _text(a, "name")
         if not name:
             continue
-        thumb = _local_image(nfo_dir, _text(a, "thumb"))
+        thumb = _local_image(nfo_dir, _text(a, "thumb"), names)
         role = _text(a, "role") or ""
         ptype = _text(a, "type") or "Actor"
         actors.append({"name": name, "role": role, "thumb": thumb, "type": ptype})
@@ -198,7 +207,8 @@ def _extra(root: ET.Element) -> dict:
     }
 
 
-def parse_movie(nfo_path: str) -> dict:
+def parse_movie(nfo_path: str, names=None) -> dict:
+    """`names`（可选）：扫描器已枚举到的 `{小写文件名: …}` —— 给了就不发 `exists`。"""
     root = ET.parse(nfo_path).getroot()
     root = _strip_root(root)
     d = os.path.dirname(nfo_path)
@@ -218,11 +228,13 @@ def parse_movie(nfo_path: str) -> dict:
         "year": year,
         "plot": _text(root, "plot") or _text(root, "tagline"),
         "rating": _rating(root),
-        "poster": _local_image(d, _text(root, "thumb")) or _local_image(d, "poster.jpg"),
-        "fanart": _local_image(d, _text(root, "fanart")) or _local_image(d, "fanart.jpg"),
+        "poster": (_local_image(d, _text(root, "thumb"), names)
+                   or _local_image(d, "poster.jpg", names)),
+        "fanart": (_local_image(d, _text(root, "fanart"), names)
+                   or _local_image(d, "fanart.jpg", names)),
         "genres": ",".join(_genre_list(root)),
         "tags": ",".join(_tag_list(root)),
-        "actors": _parse_actors(root, d),
+        "actors": _parse_actors(root, d, names),
         "directors": _parse_directors(root),
         "nfo_path": nfo_path,
         "nfo_dir": d,
@@ -230,7 +242,8 @@ def parse_movie(nfo_path: str) -> dict:
     }
 
 
-def parse_tvshow(nfo_path: str) -> dict:
+def parse_tvshow(nfo_path: str, names=None) -> dict:
+    """`names`（可选）：扫描器已枚举到的 `{小写文件名: …}` —— 给了就不发 `exists`。"""
     root = ET.parse(nfo_path).getroot()
     root = _strip_root(root)
     d = os.path.dirname(nfo_path)
@@ -250,11 +263,13 @@ def parse_tvshow(nfo_path: str) -> dict:
         "year": year,
         "plot": _text(root, "plot"),
         "rating": _rating(root),
-        "poster": _local_image(d, _text(root, "thumb")) or _local_image(d, "poster.jpg"),
-        "fanart": _local_image(d, _text(root, "fanart")) or _local_image(d, "fanart.jpg"),
+        "poster": (_local_image(d, _text(root, "thumb"), names)
+                   or _local_image(d, "poster.jpg", names)),
+        "fanart": (_local_image(d, _text(root, "fanart"), names)
+                   or _local_image(d, "fanart.jpg", names)),
         "genres": ",".join(_genre_list(root)),
         "tags": ",".join(_tag_list(root)),
-        "actors": _parse_actors(root, d),
+        "actors": _parse_actors(root, d, names),
         "directors": _parse_directors(root),
         "nfo_path": nfo_path,
         "nfo_dir": d,
@@ -262,7 +277,9 @@ def parse_tvshow(nfo_path: str) -> dict:
     }
 
 
-def parse_episode(nfo_path: str, parent_title: str = "", parent_id: int = None) -> dict:
+def parse_episode(nfo_path: str, parent_title: str = "", parent_id: int = None,
+                  names=None) -> dict:
+    """`names`（可选）：该**季目录**已枚举到的 `{小写文件名: …}` —— 给了就不发 `exists`。"""
     root = ET.parse(nfo_path).getroot()
     root = _strip_root(root)
     d = os.path.dirname(nfo_path)
@@ -273,12 +290,12 @@ def parse_episode(nfo_path: str, parent_title: str = "", parent_id: int = None) 
         "year": None,
         "plot": _text(root, "plot"),
         "rating": _to_float(_text(root, "rating")),
-        "poster": _local_image(d, _text(root, "thumb")),
+        "poster": _local_image(d, _text(root, "thumb"), names),
         "fanart": None,
         "season": _to_int(_text(root, "season")),
         "episode": _to_int(_text(root, "episode")),
         "genres": "",
-        "actors": _parse_actors(root, d),
+        "actors": _parse_actors(root, d, names),
         "directors": _parse_directors(root),
         "nfo_path": nfo_path,
         "nfo_dir": d,

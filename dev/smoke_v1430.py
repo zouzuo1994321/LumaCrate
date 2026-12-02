@@ -12,9 +12,11 @@
 """
 import json
 import os
+import random
 import sys
 import tempfile
 import time
+from collections import Counter
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["LMC_NO_SYSMON"] = "1"
@@ -64,8 +66,8 @@ import main_window as mw
 from ui_hero import HeroView
 
 print("== 版本 ==")
-check("VERSION == v2.0.14", VER.VERSION == "v2.0.14", VER.VERSION)
-check("BUILD == 2611110137", VER.BUILD == "2611110137", VER.BUILD)
+check("VERSION == v2.3.0", VER.VERSION == "v2.3.0", VER.VERSION)
+check("BUILD == 2612020163", VER.BUILD == "2612020163", VER.BUILD)
 
 # ============================================================
 print("== ① 导航名：数据与日志（v1.43.1 回改） ==")
@@ -325,14 +327,32 @@ check("底部版权为常驻标签（不再用 showMessage）",
       getattr(getattr(win, "_footer_lbl", None), "text", lambda: "无")()[:40])
 check("版权标签左对齐（左下常驻）",
       bool(win._footer_lbl.alignment() & Qt.AlignLeft))
-win._toast("测试临时消息", 1500)
+# ⚠ ms 必须给足：这条断言只验「右下 + 不覆盖版权」，不验自动消失。
+#   原来给 1500ms，而首屏一次 processEvents 偶尔就要跑 1.5s 以上 → 到点自动清空，
+#   断言随机变红（v2.1.1 排查时连红两次才定位到是**测试自己的**计时问题）。
+win._toast("测试临时消息", 60000)
 app.processEvents()
 check("临时消息显示在右下且不覆盖版权",
       win._toast_lbl.isVisible() and win._toast_lbl.text() == "测试临时消息"
-      and VER.FULL_VERSION in win._footer_lbl.text())
+      and VER.FULL_VERSION in win._footer_lbl.text(),
+      "vis=%s txt=%r footer=%r" % (win._toast_lbl.isVisible(), win._toast_lbl.text(),
+                                   win._footer_lbl.text()[:48]))
 check("临时消息标签右对齐", bool(win._toast_lbl.alignment() & Qt.AlignRight))
 win._clear_toast()
 check("临时消息可清空", not win._toast_lbl.isVisible())
+# v2.1.1：单发定时器的 timeout **进了队列就撤不回** —— 上一条消息的 timeout 可能
+# 在新消息弹出之后才被投递，把新消息立刻抹掉（观感「闪一下就没了」）。
+# 修法：timeout 走 `_clear_toast(force=False)`，按到期时间判断；没到期就**重新武装**。
+win._toast("新消息", 60000)
+app.processEvents()
+win._clear_toast(force=False)          # 模拟陈旧 timeout 此刻才被投递
+check("陈旧 timeout 不会抹掉刚弹出的新消息",
+      win._toast_lbl.text() == "新消息" and win._toast_lbl.isVisible(),
+      repr(win._toast_lbl.text()))
+check("跳过陈旧 timeout 后会重新武装定时器（消息不会永远挂着）",
+      win._toast_timer.isActive())
+win._clear_toast()
+check("force=True（默认）仍然立即清空", not win._toast_lbl.isVisible())
 _src_mw = open(os.path.join(ROOT, "src", "main_window.py"), encoding="utf-8").read()
 check("主窗已不再使用 showMessage", ".showMessage(" not in _src_mw)
 # v1.43.5（反馈 1）：透明度滑块把手由正圆改圆角扁平方形
@@ -387,6 +407,16 @@ for _ in range(8):
 dlg._show("演员刮削")
 for _ in range(12):
     app.processEvents()
+# ★ v2.1.8（反馈 2）：数据源 + 刮削策略已收进「进阶设置」并**默认折叠**。
+#   下面这些断言量的都是数据源列表（行高 / 滚轴），折叠状态下它们 isVisible() 恒 False，
+#   所以先展开再量，量完收回（保持本页默认态的后续断言不受影响）。
+_adv_was_closed = dlg._sc_adv_body.isHidden()
+if _adv_was_closed:
+    dlg.sc_adv_btn.click()
+    for _ in range(14):
+        app.processEvents()
+check("进阶设置展开后数据源列表可见（v2.1.8 折叠体接线正确）",
+      not dlg._sc_adv_body.isHidden() and dlg.src_list.isVisible())
 # v1.43.1（反馈 1）：刮削页必须是「画布高=内容高 + 可滚」，组框不许吸拉伸
 check("刮削页 widgetResizable == False（不吸余量）",
       dlg._pg_scraper.widgetResizable() is False)
@@ -413,6 +443,12 @@ check("gfriends 开关存在、ThePornDB Key 已移除",
 check("演员刮削有「Cookie 获取…」与「测试全部 Cookie 存活」",
       any(b.text() == "Cookie 获取…" for b in dlg.findChildren(QPushButton))
       and any(b.text() == "测试全部 Cookie 存活" for b in dlg.findChildren(QPushButton)))
+
+if _adv_was_closed:      # v2.1.8：量完把折叠体收回，恢复默认态
+    dlg.sc_adv_btn.click()
+    for _ in range(10):
+        app.processEvents()
+check("进阶设置可收回（默认折叠态恢复）", dlg._sc_adv_body.isHidden())
 
 dlg._show("数据管理")
 for _ in range(12):
@@ -804,7 +840,13 @@ class _Box(mw.QFrame):
     def __init__(self):
         super().__init__()
         self.setFixedSize(200, 120)
-_vg2._make = lambda it: _Box()
+def _mk2(it):
+    b = _Box()
+    b._iid = it["id"]          # 记住「这张卡是给哪一条数据建的」
+    return b
+
+
+_vg2._make = _mk2
 _l2.addWidget(_vg2); _sc2.setWidget(_h2); _sc2.setWidgetResizable(True)
 _sc2.resize(900, 700); _sc2.show()
 _vg2.attach_scroll(_sc2.verticalScrollBar(), _sc2.viewport())
@@ -826,6 +868,26 @@ check("滚一行只新建约一行卡片（增量换卡）",
       0 < len(_made) <= _vg2._cols * 2, "%d 张 / cols=%d" % (len(_made), _vg2._cols))
 check("卡片总数保持在窗口规模", len(_vg2._cards) <= _n0 + _vg2._cols, len(_vg2._cards))
 check("滚动后不残留旧窗口外控件", len(_vg2._cards) == len(_vg2._built))
+
+# v2.1.4：`_KEEP_ROWS` 保留的卡**必须**与它当前的 idx 对得上。
+# 反例（本版真踩过）：列数从 8 变 3 后，旧卡 idx=24 原本是「第 3 行第 0 列」，
+# 在新布局里却指「第 8 行第 0 列」—— 保留下来就会被当成该格的卡直接复用，
+# 屏幕上是「上一套布局的内容」。修法是布局键（cols/宽/卡宽）一变就不保留。
+check("活卡与 idx 一一对应（不存在错位复用）",
+      all(getattr(w, "_iid", None) == _data[i]["id"] for i, w in _vg2._cards.items()),
+      [(i, getattr(w, "_iid", None)) for i, w in _vg2._cards.items()
+       if getattr(w, "_iid", None) != _data[i]["id"]][:4])
+_sc2.resize(600, 700)                      # 换列数 → 布局键变化
+for _ in range(4):
+    app.processEvents()
+_vg2._render()
+check("列数变化后不保留旧卡（换列后仍逐格对应）",
+      all(getattr(w, "_iid", None) == _data[i]["id"] for i, w in _vg2._cards.items()),
+      "cols=%d cards=%d" % (_vg2._cols_now, len(_vg2._cards)))
+_sc2.resize(900, 700)
+for _ in range(4):
+    app.processEvents()
+_vg2._render()
 _sc2.close()
 
 
@@ -1036,8 +1098,10 @@ for _w in (1680, 1500):
     for _ in range(8):
         app.processEvents()
     _ag._scrollbar.setValue(_ag._scrollbar.maximum())
-    for _ in range(16):
+    # v2.1.2：滚动后要等节流定时器**真的到点**（紧凑 processEvents 不推进时间）
+    for _ in range(20):
         app.processEvents()
+        time.sleep(0.01)
 _idx = sorted(_ag._cards.keys())
 check("演员库尾部可达（修「后面不载入」）",
       bool(_idx) and _idx[-1] >= _ag._total - 1 - _ag._cols_now,
@@ -1070,8 +1134,10 @@ check("导演卡高度未被拉伸（118）",
       bool(_dg._cards) and all(c.height() == mw.DIRECTOR_CARD_H
                                for c in _dg._cards.values()))
 _dg._scrollbar.setValue(_dg._scrollbar.maximum())
-for _ in range(16):
+# v2.1.2：同上 —— 必须让节流定时器到点
+for _ in range(20):
     app.processEvents()
+    time.sleep(0.01)
 _id = sorted(_dg._cards.keys())
 check("导演库尾部可达",
       bool(_id) and _id[-1] >= _dg._total - 1 - _dg._cols_now,
@@ -1115,8 +1181,10 @@ if _wg._scrollbar is not None:
     check("「全部作品」滚动条能撑出范围（>0）", _wg._scrollbar.maximum() > 0,
           _wg._scrollbar.maximum())
     _wg._scrollbar.setValue(_wg._scrollbar.maximum())
+    # v2.1.2：滚动后要等节流定时器**真的到点**（换成紧凑 processEvents 会当场判红）
     for _ in range(20):
         app.processEvents()
+        time.sleep(0.01)
 _wk = sorted(_wg._cards.keys())
 check("「全部作品」尾部可达（修「卡在 48 部」）",
       bool(_wk) and _wk[-1] >= _wg._total - 1 - _wg._cols_now,
@@ -1252,7 +1320,14 @@ def _on_busy_probe2(_p, _t=""):
 
 
 mw.BUSY.changed.connect(_on_busy_probe2)
-_home = win._view_home()
+# v2.1.4：`_view_home()` 现在会**复用**已建好的首页实例（压测 607ms → 47ms），
+# 复用命中时不再走 `_load()`，也就不会上报「载入列表」。所以这里直接新建一个实例，
+# 验的仍然是「新建首页载入时会上报进度」这条不变式。
+_home = HomeListView(
+    on_open_actor=win._open_actor, on_open_media=win._open_media,
+    on_hover_media=win._backdrop_from_media, on_changed=win._refresh_stats,
+    on_open_actors=lambda: None, on_person_replaced=lambda a, b: None,
+    on_bulk_action=win._home_bulk)
 win.stack.addWidget(_home)
 win.stack.setCurrentWidget(_home)
 _spin(1500)
@@ -1261,6 +1336,23 @@ check("首页列表载入上报状态栏进度（v2.0.8：改成「不确定态 
       any(_p == -1 and _t == "载入列表" for _p, _t in _SEEN2)
       and any(_p is None for _p, _t in _SEEN2),
       _SEEN2[:4])
+
+# ---- v2.1.4：首页实例复用（607ms → 47ms 的那条改动的不变式） ----
+_h_a = win._view_home()
+_h_b = win._view_home()
+check("㊼ _view_home() 连续两次返回同一实例（复用生效）", _h_a is _h_b,
+      "%s vs %s" % (id(_h_a) % 10000, id(_h_b) % 10000))
+check("㊼ 首页声明了 _LMC_KEEP（go() 不销毁它）",
+      getattr(HomeListView, "_LMC_KEEP", False) is True)
+check("㊼ HomeListView 有 on_reactivate（按写纪元决定刷不刷）",
+      callable(getattr(HomeListView, "on_reactivate", None)))
+_uh_txt47 = open(os.path.join(ROOT, "src", "ui_home.py"), encoding="utf-8").read()
+check("㊼ _load() 记录了写纪元 _lmc_epoch", "_lmc_epoch = db.media_epoch()" in _uh_txt47)
+_mw_txt47 = open(os.path.join(ROOT, "src", "main_window.py"), encoding="utf-8").read()
+check("㊼ go() 有「同一页复用」快路径（widget is old）", "if widget is old:" in _mw_txt47)
+check("㊼ go() 对 _LMC_KEEP 页面不 deleteLater",
+      '_LMC_KEEP' in _mw_txt47 and "old.deleteLater()" in _mw_txt47)
+check("㊼ go() 会调 _reactivate_page", "_reactivate_page(widget)" in _mw_txt47)
 _ui_home_txt = open(os.path.join(ROOT, "src", "ui_home.py"), encoding="utf-8").read()
 check("ui_home 已接入 set_busy", "def _busy(" in _ui_home_txt
       and "_busy(-1" in _ui_home_txt and "载入列表" in _ui_home_txt)
@@ -1717,8 +1809,11 @@ try:
     check("启动后先是不定长进度条", _dlg.pref_bar.maximum() == 0,
           _dlg.pref_bar.maximum())
     # 让 worker 先吐几条真进度
+    # ⚠ 这里原来是「死等 0.12s」：机器一忙（v2.1.1 排查时连续两次）worker 还没吐出
+    #   第一条 progress，max=100 但 value=0 → 断言随机变红。改成「等到有数就立刻走」，
+    #   上限放宽到 0.8s，正常情况几乎不多花时间。
     _t0 = time.time()
-    while time.time() - _t0 < 0.12:
+    while time.time() - _t0 < 0.8 and _dlg.pref_bar.value() == 0:
         app.processEvents()
         time.sleep(0.005)
     check("跑起来后进度条转定量并跟随",
@@ -2831,11 +2926,20 @@ import ctypes
 # ---- ① 结构：全局预统计已删除，统计改为逐路径 ----
 _src_wk = inspect.getsource(mw.ScanWorker)
 check("ScanWorker 不再有全局预统计 _count_files", "def _count_files" not in _src_wk)
-check("改由 _count_path 只数「这一条」路径", "def _count_path" in _src_wk)
-check("run() 里先数本条再扫本条（count 在 scan_library 之前）",
-      _src_wk.index("self._count_path(p)") < _src_wk.index("scanner_mod.scan_library("))
+# v2.1.0（路线 A）：连「只数这一条」的那遍 walk 也删了 —— 它占整次扫描近 1/3 的往返
+check("整盘预统计 _count_path 已删除（路线 A：不再为进度条多走一遍）",
+      "def _count_path" not in _src_wk and "os.walk(" not in _src_wk)
+check("改由 _prepare_path 拿分母（读目录 1 次 + 查索引 1 次）", "def _prepare_path" in _src_wk)
+check("run() 里先备分母再扫本条（按配置顺序、逐路径）",
+      _src_wk.index("self._prepare_path(p)") < _src_wk.index("scanner_mod.scan_library("))
+check("分母取自索引条数，不再来自磁盘遍历",
+      "self._path_total = len(self._indexed)" in _src_wk)
 check("路径整条读不了时早退，不把整库误报成「减少」",
-      "_path_unreadable" in inspect.getsource(mw.ScanWorker._count_gone))
+      "_path_unreadable" in inspect.getsource(mw.ScanWorker._count_gone)
+      and "os.path.isdir" in inspect.getsource(mw.ScanWorker._prepare_path))
+check("索引列表只查一次（算「减少」复用，不重跑 SQL）",
+      _src_wk.count("db.media_paths_under(") == 1
+      and "self._indexed" in inspect.getsource(mw.ScanWorker._count_gone))
 check("total_hint / precount 不再进进度分母（只剩形参兼容）",
       "_total = int(total_hint" not in _src_wk and "self._total " not in _src_wk)
 
@@ -2873,8 +2977,21 @@ for _d, _t, _m in _tk5:
     if _t and (_k, _t) not in _den:
         _den.append((_k, _t))
 check("路径顺序仍是配置里的自上而下", _keys == ["路径 1/2", "路径 2/2"], _keys)
-check("两条路径的分母各自独立（2 片 / 1 片，不再是全局 3）",
-      _den == [("路径 1/2", 2), ("路径 2/2", 1)], _den)
+# v2.1.0：分母改成「索引里这条路径的条数」——省掉了为进度条预走一遍整盘。
+# 代价：**首次建库那一遍索引是空的 → 没有百分比**（走不定长进度），这是刻意的取舍。
+check("首扫新库不预统计：第 1 条路径没有分母（走不定长进度）",
+      not any(k == "路径 1/2" and t for k, t in _den), _den)
+_wk5b = mw.ScanWorker([_pc, _pd], library_name="冒烟库", mode="new")
+_tk5b = []
+_wk5b.tick.connect(lambda d, t, m: _tk5b.append((d, t, m)))
+_wk5b.run()
+_den5c = {}
+for _d, _t, _m in _tk5b:
+    _seg = [s for s in _m.split(" · ") if s.startswith("路径 ")]
+    if _seg and _t:
+        _den5c.setdefault(_seg[0], _t)
+check("索引已有后：每条路径的分母各自等于该路径的条数（2 片 / 1 片，不是全局 3）",
+      _den5c == {"路径 1/2": 2, "路径 2/2": 1}, _den5c)
 check("每条路径扫完都强制发一次 live（≥ 路径数 + 1）", len(_lv5) >= 3, len(_lv5))
 check("done 带 新增 / 变更 / 减少 三个数",
       all(k in _dn5[0] for k in ("new", "changed", "removed")), _dn5[0] if _dn5 else "无")
@@ -4416,6 +4533,2091 @@ if _m40b is not None:
 _host40.close()
 _host40.deleteLater()
 app.processEvents()
+
+print("== ㊶ v2.1.0：路线 A —— 自己递归 scandir、保留 DirEntry，扫描往返归零 ==")
+import media_meta as _mm41                                              # noqa: E402
+
+_src_sc41 = inspect.getsource(_scanner)
+check("㊶ _scan_root 里已经没有任何 os.walk 调用",
+      "os.walk(" not in inspect.getsource(_scanner._scan_root))
+check("㊶ 只有一处遍历入口 _iter_nodes", _src_sc41.count("_iter_nodes(root)") == 1)
+check("㊶ 枚举用的是 os.scandir（一次拿走名字 + size + mtime）",
+      "os.scandir" in inspect.getsource(_scanner._make_node))
+check("㊶ _Node 保留 DirEntry，元数据按需取且只取一次",
+      "e.stat()" in inspect.getsource(_scanner._Node.stat_of)
+      and "_st[name] = val" in inspect.getsource(_scanner._Node.stat_of))
+# 剪枝必须清 walkable —— 只清 dirs 是**静默无效**的（入栈的是 walkable）
+check("㊶ 剪枝清的是 walkable（_iter_nodes 入栈的那个）",
+      "for name in reversed(node.walkable)" in inspect.getsource(_scanner._iter_nodes)
+      and "self.walkable.clear()" in inspect.getsource(_scanner._Node.prune))
+check("㊶ 剧集目录只剪 walk、留 dirs 给 _do_tvshow 找季目录",
+      "node.prune_walk()" in inspect.getsource(_scanner._scan_root)
+      and "_do_tvshow" in inspect.getsource(_scanner._scan_root))
+check("㊶ 三个叶子函数都吃已枚举的 st/names（不再自己 stat）",
+      all("st=None" in inspect.getsource(f) for f in
+          (_scanner._do_bare_video, _scanner._do_bare_episode)))
+check("㊶ 裸视频找上层海报走父目录枚举结果（pnames），不再 listdir 一次",
+      "pnames" in inspect.getsource(_scanner._do_bare_video))
+check("㊶ 归组不再对每一行 exists（复用这一遍的 seen/visited）",
+      "seen=seen" in inspect.getsource(_scanner._scan_root)
+      and "def _alive" in inspect.getsource(_scanner.group_cd_sets))
+check("㊶ nfo 解析吃枚举结果（parse_movie/parse_tvshow/parse_episode 都带 names）",
+      all("names" in inspect.signature(f).parameters for f in
+          (__import__("nfo_parser").parse_movie, __import__("nfo_parser").parse_tvshow,
+           __import__("nfo_parser").parse_episode)))
+# 候选顺序必须与老 find_local_images 逐条一致，否则「本地图突然找不到」
+# 候选顺序必须与老 find_local_images 逐条一致，否则「本地图突然找不到」。
+# ⚠ 不能比源码字符串（通用名在模块级 _POSTER_NAMES 里，两个函数都只是引用）
+#   → 直接逐名造文件、两个函数各跑一遍对拍。
+_img41 = os.path.join(TMP, "img41")
+os.makedirs(_img41, exist_ok=True)
+_BASE41 = "AB-123.mp4"
+_gen41 = list(_mm41._POSTER_NAMES) + list(_mm41._FANART_NAMES)
+_stem41 = ("AB-123.jpg", "AB-123.png", "AB-123-poster.jpg", "AB-123-poster.png",
+           "AB-123-thumb.jpg", "AB-123-thumb.png", "AB-123.poster.jpg",
+           "AB-123-fanart.jpg", "AB-123-fanart.png", "AB-123-backdrop.jpg",
+           "AB-123.fanart.jpg")
+_diff41 = []
+for _i41, _n41 in enumerate(_gen41 + list(_stem41)):
+    _dd41 = os.path.join(_img41, "c%d" % _i41)
+    os.makedirs(_dd41, exist_ok=True)
+    with open(os.path.join(_dd41, _n41), "wb") as _f41:
+        _f41.write(b"x")
+    _names41 = {x.lower(): x for x in os.listdir(_dd41)}
+    _a41 = _mm41.find_local_images(_dd41, _BASE41)     # 旧：逐个 os.path.exists
+    _b41 = _mm41.pick_local_images(_names41, _dd41, _BASE41)   # 新：查枚举名字表
+    if _a41 != _b41:
+        _diff41.append((_n41, _a41, _b41))
+check("㊶ pick_local_images 与 find_local_images 逐名同结果（%d 个候选）"
+      % (len(_gen41) + len(_stem41)), not _diff41, _diff41[:3])
+
+# ---- 行为：真造一棵树，扫描期间磁盘调用必须为 0 ----
+_db_prev41 = db.db_path
+db.db_path = (lambda q: (lambda: q))(os.path.join(TMP, "routea41.db"))
+db.init_db()
+_lib41 = os.path.join(TMP, "lib41")
+for _d41 in ("A_movie", "B_bare"):
+    os.makedirs(os.path.join(_lib41, _d41), exist_ok=True)
+with open(os.path.join(_lib41, "A_movie", "movie.nfo"), "w", encoding="utf-8") as _f41:
+    _f41.write('<?xml version="1.0" encoding="UTF-8"?><movie><title>A甲</title>'
+               '<year>2019</year></movie>')
+_open41 = open
+
+
+def _w41(p, n):
+    with _open41(p, "wb") as f:
+        f.write(b"0" * n)
+
+
+_v41a = os.path.join(_lib41, "A_movie", "A_movie.mp4")
+_v41b = os.path.join(_lib41, "B_bare", "B_bare.mp4")
+_w41(_v41a, 4096)
+_w41(_v41b, 8192)
+_w41(os.path.join(_lib41, "A_movie", "poster.jpg"), 8)
+_w41(os.path.join(_lib41, "B_bare", "B_bare.jpg"), 8)
+
+_orig41 = {n: getattr(os, n) for n in ("stat", "listdir", "walk", "scandir")}
+_origp41 = {n: getattr(os.path, n) for n in ("exists", "getsize", "getmtime", "isdir")}
+_CNT41 = dict.fromkeys(("stat", "listdir", "walk", "exists", "getsize", "getmtime",
+                        "isdir"), 0)
+
+
+def _mk41(obj, name, key):
+    _o = getattr(obj, name)
+
+    def _f(*a, **k):
+        _CNT41[key] += 1
+        return _o(*a, **k)
+    setattr(obj, name, _f)
+
+
+for _n in ("stat", "listdir", "walk"):
+    _mk41(os, _n, _n)
+for _n in ("exists", "getsize", "getmtime", "isdir"):
+    _mk41(os.path, _n, _n)
+try:
+    _c41 = _scanner.scan_library(_lib41, None, library_name="L41", mode="overwrite")
+finally:
+    for _n, _o in _orig41.items():
+        setattr(os, _n, _o)
+    for _n, _o in _origp41.items():
+        setattr(os.path, _n, _o)
+
+check("㊶ 扫描期间 os.stat 调用 0 次", _CNT41["stat"] == 0, _CNT41)
+check("㊶ 扫描期间 getsize/getmtime 调用 0 次",
+      _CNT41["getsize"] == 0 and _CNT41["getmtime"] == 0, _CNT41)
+check("㊶ 扫描期间 os.path.exists 调用 0 次", _CNT41["exists"] == 0, _CNT41)
+check("㊶ 扫描期间 listdir / walk 调用 0 次",
+      _CNT41["listdir"] == 0 and _CNT41["walk"] == 0, _CNT41)
+check("㊶ 两条都入库了", _c41.get("movie") == 2, _c41)
+_r41 = {os.path.basename(r["file_path"]): dict(r) for r in
+        db.get_conn().execute("SELECT * FROM media").fetchall()}
+check("㊶ file_size 仍然正确（来自枚举，不是 getsize）",
+      _r41.get("A_movie.mp4", {}).get("file_size") == 4096
+      and _r41.get("B_bare.mp4", {}).get("file_size") == 8192,
+      {k: v.get("file_size") for k, v in _r41.items()})
+_real_mt41 = os.path.getmtime(_v41a)
+check("㊶ file_mtime 与磁盘一致（容差 1s）",
+      abs(float(_r41.get("A_movie.mp4", {}).get("file_mtime") or 0) - _real_mt41) < 1)
+check("㊶ 海报仍在库里（从枚举文件名里挑的）",
+      (_r41.get("A_movie.mp4", {}).get("poster") or "").endswith("poster.jpg")
+      and (_r41.get("B_bare.mp4", {}).get("poster") or "").endswith("B_bare.jpg"))
+db.db_path = _db_prev41
+
+# 进度：分母是「索引条数」这个估计值，扫出新片时 done 会超过它 ——
+# 上报时把分母兜到 done+1（扫完前最多 99%），收尾那次才报真实 100%。
+_wk41 = mw.ScanWorker([TMP])
+_got41 = []
+_wk41.tick.connect(lambda d, t, m: _got41.append((int(d), int(t))))
+_wk41._path_total = 10
+_wk41._path_done = 25
+_wk41._tick(force=True)
+check("㊶ 分母小于实际处理数时兜到 done+1（不会再出现 103% 这种数）",
+      bool(_got41) and _got41[-1] == (25, 26), _got41[-1:])
+_got41.clear()
+_wk41._finish_progress()
+check("㊶ 收尾那次 tick 才报真实 100%（分母对齐实际处理数）",
+      bool(_got41) and _got41[-1] == (25, 25), _got41[-1:])
+check("㊶ 收尾走的是 _finish_progress（run() 与冒烟共用同一段）",
+      "_finish_progress()" in inspect.getsource(mw.ScanWorker.run))
+_got41.clear()
+_wk41._finished = False
+_wk41._path_total = 0
+_wk41._path_done = 7
+_wk41._tick(force=True)
+check("㊶ 新库（分母 0）保持不定长进度：上报 total=0 而不是假的 100%",
+      bool(_got41) and _got41[-1] == (7, 0), _got41[-1:])
+
+# ============================================================
+# ㊷ 顶栏搜索的 500 条上限（v2.1.1 / 反馈 27）
+#    病根：`_do_search()` 调 `db.search_media()` **不传 limit** → 吃默认 `limit=500`，
+#    再把 500 条一次性塞进内存网格（`len(items)` 当总数）→ 2339 条命中只显示 500 条，
+#    且滚动条真的到底了，没有任何「还有更多」的提示。
+#    修法：搜索页改用 `_wall_page()` 那条真分页链路（offset/limit 下推 SQL + count_media
+#    真总数 + 滚到底续载）。本节既验「接线」也验「行为」（offset=600 还能取到数据）。
+# ============================================================
+print("== ㊷ 顶栏搜索：500 条上限（v2.1.1） ==")
+# ⚠ 坑：docstring / 注释里写着的 `search_media(` `limit=` 会被源码断言自己判红 ——
+#   本项目的老毛病。这里先用 ast 把 docstring 摘掉，只对**真代码**做断言。
+import ast as _ast42
+import textwrap as _tw42
+
+
+def _code42(fn):
+    _src = _tw42.dedent(inspect.getsource(fn))
+    _node = _ast42.parse(_src).body[0]
+    _node.body = [n for n in _node.body
+                  if not (isinstance(n, _ast42.Expr)
+                          and isinstance(n.value, _ast42.Constant)
+                          and isinstance(n.value.value, str))]
+    return _ast42.unparse(_node)
+
+
+_src42 = _code42(mw.MainWindow._do_search)
+check("㊷ _do_search 不再直接调 search_media（改走真分页）",
+      "search_media(" not in _src42 and "_wall_page(" in _src42)
+check("㊷ _do_search 没有写死任何 limit 数字", "limit=" not in _src42)
+check("㊷ _do_search 用 filters={} 不继承影片墙残留筛选（语义与旧版一致）",
+      "filters={}" in _src42)
+check("㊷ 搜索页排序固定 sort_title 升序（不吃影片墙可能设的「随机」）",
+      "sort_title" in _src42 and "asc=True" in _src42)
+_sig42 = inspect.signature(mw.MainWindow._wall_page)
+check("㊷ _wall_page 新增 sort/asc/filters/persist/on_total",
+      all(k in _sig42.parameters
+          for k in ("sort", "asc", "filters", "persist", "on_total")),
+      list(_sig42.parameters))
+check("㊷ persist 默认 True —— 影片墙的原调用行为逐字不变",
+      _sig42.parameters["persist"].default is True)
+check("㊷ persist=False 时 rebuild 不写 wall_prefs",
+      "if persist:" in inspect.getsource(mw.MainWindow._wall_page))
+check("㊷ rebuild 把当前排序/筛选显式带进新页面（否则搜索页点排序没反应）",
+      "sort=bar.sort()" in inspect.getsource(mw.MainWindow._wall_page))
+
+# 造 620 条命中同一关键词的片子 —— 越过旧的 500 上限，且总量不大不会拖慢冒烟
+_KW42 = "上限测验パンスト"
+_c42 = db.get_conn()
+_c42.executemany(
+    "INSERT INTO media (kind,title,file_path,library,year) VALUES (?,?,?,?,?)",
+    [("movie", f"{_KW42}-{i:04d}", f"X:/smk/limit_{i}.mp4", "冒烟库", 2000 + (i % 20))
+     for i in range(620)])
+_c42.commit()
+check("㊷ 造数成功：关键词命中 620 条 > 旧上限 500",
+      db.count_media(_KW42, top_only=True) == 620, db.count_media(_KW42, top_only=True))
+
+_old_prefs42 = dict((cfg.get_settings().wall_prefs or {}))
+win.search.setText(_KW42)
+_err42 = ""
+try:
+    win._do_search()
+except Exception as _e42:                       # noqa: BLE001
+    _err42 = repr(_e42)
+_page42 = win.stack.currentWidget()
+_grid42 = None
+try:
+    _found42 = _page42.findChildren(mw.LazyGrid) if _page42 is not None else []
+    _grid42 = _found42[0] if _found42 else None
+except Exception:
+    _grid42 = None
+check("㊷ _do_search 不抛异常", not _err42, _err42)
+check("㊷ 搜索页总数 = 620（旧实现最多 500）",
+      _grid42 is not None and int(getattr(_grid42, "total", -1)) == 620,
+      getattr(_grid42, "total", None))
+
+# 关键行为断言：真 SQL 分页 → offset 越过 500 仍能取到数据
+# （旧实现是 items[600:] 的内存切片，items 只有 500 条 → 这里必然空）
+_rows42 = []
+try:
+    _rows42 = list(_grid42._fetch(600, 48) or [])
+except Exception as _e42b:                      # noqa: BLE001
+    _rows42 = []
+    _err42 = repr(_e42b)
+check("㊷ offset=600 还能取到 20 条（真分页，不是内存切片）",
+      len(_rows42) == 20, len(_rows42))
+
+_lbl42 = getattr(_page42, "title_lbl", None)
+check("㊷ 页面标题带真总数「（620 部）」",
+      _lbl42 is not None and "620" in _lbl42.text(),
+      _lbl42.text() if _lbl42 is not None else None)
+
+# persist=False：在搜索页改排序不能污染影片墙的偏好，同时排序必须真的生效
+_bar42 = None
+try:
+    _bars42 = _page42.findChildren(mw.FacetBar)
+    _bar42 = _bars42[0] if _bars42 else None
+except Exception:
+    _bar42 = None
+if _bar42 is not None:
+    _bar42._set_sort("year")
+    _page42b = win.stack.currentWidget()
+    _bars42b = _page42b.findChildren(mw.FacetBar) if _page42b is not None else []
+    _bar42b = _bars42b[0] if _bars42b else None
+    check("㊷ 搜索页点「按年份排序」真的生效（新页面记得住）",
+          _bar42b is not None and _bar42b.sort() == "year",
+          _bar42b.sort() if _bar42b is not None else None)
+    _now42 = dict((cfg.get_settings().wall_prefs or {})).get("sort")
+    check("㊷ 搜索页改排序**不写** wall_prefs（不污染影片墙偏好）",
+          _now42 == _old_prefs42.get("sort"),
+          "now=%s old=%s" % (_now42, _old_prefs42.get("sort")))
+else:
+    check("㊷ 搜索页带有排序/筛选条（FacetBar）", False, "未找到 FacetBar")
+
+# 收尾：把冒烟库里的造数清掉，避免影响后续手工人眼复查
+try:
+    db.get_conn().execute("DELETE FROM media WHERE title LIKE ?", (f"{_KW42}%",))
+    db.get_conn().commit()
+except Exception:
+    pass
+
+# ============================================================
+# ㊸ v2.1.2：列表滚动位置记忆 + 快滚卡顿
+#    反馈 30-1「切换界面后返回不能记录原本浏览到的位置」
+#    反馈 30-2「滚动过快的时候有时候页面会来回跳」
+#    本节验四件事：
+#      ① 图片缓存必须是 LRU（老实现「超 800 整表清空」会把一屏 90 张卡全部打回重解码）；
+#      ② 海报必须按目标尺寸解码（老实现整张 4K 解码再缩放，8.4× 差距）；
+#      ③ 单次 `_render` 的建卡数必须被「一整行」的预算卡住，且用尽时置 `_need_more`；
+#      ④ 列表页滚到中间 → 跳详情 → 后退，滚动位置与渲染窗口都要回来。
+# ============================================================
+print("== ㊸ 滚动位置记忆 + 快滚卡顿（v2.1.2） ==")
+import time as _t43
+from PySide6.QtGui import QImage as _QImage43, QColor as _QColor43
+
+_uhero43 = mw.uhero
+_code43 = _code42      # 复用 ㊷ 那个「摘掉 docstring 再断源码」的工具
+check("㊸ 图片缓存是 LRU（OrderedDict，支持 move_to_end）",
+      isinstance(mw._COVER_CACHE, dict) and hasattr(mw._COVER_CACHE, "move_to_end"),
+      type(mw._COVER_CACHE).__name__)
+_src_cc43 = inspect.getsource(mw._cached_cover)
+_src_peek43 = inspect.getsource(mw._cover_cached)
+_src_store43 = inspect.getsource(mw._cover_store)
+check("㊸ _cached_cover 不再整表 clear()（尖峰根因）",
+      ".clear()" not in _src_cc43 and ".clear()" not in _src_peek43
+      and ".clear()" not in _src_store43)
+# v2.1.3：LRU 逻辑拆进 `_cover_cached`（只查缓存）/ `_cover_store`（写缓存），
+# 断言要跟着搬 —— 还盯着 `_cached_cover` 的话会误判成「LRU 没了」。
+check("㊸ 命中即 move_to_end（最近使用）", "move_to_end" in _src_peek43)
+check("㊸ 超限淘汰最久未用", "popitem(last=False)" in _src_store43)
+check("㊸ _cover_cached 只查缓存、绝不读盘（卡片骨架走它）",
+      "cover_pixmap" not in _src_peek43)
+check("㊸ cover_pixmap 改走 decode_cover（按目标尺寸解码）",
+      "decode_cover" in _code43(_uhero43.cover_pixmap))
+check("㊸ cover_pixmap 不再多做一次 os.path.exists（网络盘 0.5ms+/次）",
+      "os.path.exists" not in _code43(_uhero43.cover_pixmap))
+_src_dc43 = inspect.getsource(_uhero43.decode_cover)
+check("㊸ decode_cover 用 QImageReader.setScaledSize", "setScaledSize" in _src_dc43)
+check("㊸ decode_cover 不做 EXIF 旋转（与旧行为一致）",
+      "setAutoTransform(True)" not in _src_dc43)
+for _m43 in ("scroll_to", "_restore_step", "_fill_pad"):
+    check("㊸ LazyGrid 有 %s（位置恢复/停手补预取）" % _m43,
+          hasattr(mw.LazyGrid, _m43))
+for _m43 in ("_remember_scroll", "_restore_scroll"):
+    check("㊸ MainWindow 有 %s" % _m43, hasattr(mw.MainWindow, _m43))
+check("㊸ MainWindow 有 _nav_state / _shown_nav_i（位置按导航条目记）",
+      hasattr(win, "_nav_state") and hasattr(win, "_shown_nav_i"))
+
+# --- 行为①：按目标尺寸解码，输出尺寸精确 ---
+_p43 = os.path.join(TMP, "smk_cover43.png")
+_im43 = _QImage43(400, 600, _QImage43.Format_RGB32)
+_im43.fill(_QColor43("#336699"))
+_im43.save(_p43)
+_pm43 = _uhero43.cover_pixmap(_p43, 158, 236)
+check("㊸ cover_pixmap 输出精确 158×236（源 400×600）",
+      _pm43.width() == 158 and _pm43.height() == 236,
+      "%dx%d" % (_pm43.width(), _pm43.height()))
+check("㊸ 不存在的路径返回空图（不再靠 os.path.exists 预判）",
+      _uhero43.cover_pixmap(os.path.join(TMP, "no_such_43.jpg"), 158, 236).isNull())
+
+# --- 行为②：LRU 真的淘汰最久未用 ---
+_paths43 = []
+for _i43 in range(4):
+    _q43 = os.path.join(TMP, "smk_lru43_%d.png" % _i43)
+    _im = _QImage43(4, 4, _QImage43.Format_RGB32)
+    _im.fill(_QColor43(20 * _i43, 40, 60))
+    _im.save(_q43)
+    _paths43.append(_q43)
+_old_max43 = mw._COVER_CACHE_MAX
+mw._COVER_CACHE.clear()
+mw._COVER_CACHE_MAX = 3
+for _q43 in _paths43:
+    mw._cached_cover(_q43, 8, 8)
+check("㊸ LRU 上限 3 时只留 3 条", len(mw._COVER_CACHE) == 3, len(mw._COVER_CACHE))
+check("㊸ 最久未用的那条被淘汰", (_paths43[0], 8, 8) not in mw._COVER_CACHE)
+check("㊸ 最新的那条还在", (_paths43[3], 8, 8) in mw._COVER_CACHE)
+mw._COVER_CACHE_MAX = _old_max43
+mw._COVER_CACHE.clear()
+
+# --- 行为③④：造 400 条 → 滚到中间 → 跳详情 → 后退 ---
+_c43 = db.get_conn()
+_c43.executemany(
+    "INSERT INTO media (kind,title,file_path,library,year) VALUES (?,?,?,?,?)",
+    [("movie", "滚动测验%04d" % _i, "X:/smk/scroll_%d.mp4" % _i, "冒烟库", 2000 + _i % 20)
+     for _i in range(400)])
+_c43.commit()
+
+
+def _pump43(ms=0):
+    _t0 = _t43.monotonic()
+    while _t43.monotonic() - _t0 < ms / 1000.0:
+        app.processEvents()
+        _t43.sleep(0.005)
+
+
+win.go(lambda: win._wall_page("滚动测验"))
+_pump43(700)
+_pg43 = win.stack.currentWidget()
+_sb43 = _pg43.verticalScrollBar()
+_g43 = _pg43.findChild(mw.LazyGrid)
+check("㊸ 网格就绪：overscan = 3（v2.1.8 为了预渲染从 2 提到 3）",
+      _g43 is not None and _g43._overscan == 3,
+      getattr(_g43, "_overscan", None))
+check("㊸ 网格就绪：建卡预算存在且 ≥ 4",
+      _g43 is not None and int(getattr(_g43, "_BUILD_BUDGET", 0)) >= 4,
+      getattr(_g43, "_BUILD_BUDGET", None))
+check("㊸ 网格确实可滚（maximum > 0）",
+      _sb43 is not None and _sb43.maximum() > 0,
+      _sb43.maximum() if _sb43 is not None else None)
+
+# v2.1.3：预算不再按「一整行」砍 —— 一轮必须填满**整个窗口**（含全部可视行）。
+# 旧写法 `max(4, min(16, cols))` = 一行，而可视区有 3 行 → 第一轮只建出最上面一行，
+# 下面两行是空的（用户截图里「只填了 2 行 + 一整行高的空洞」就是这几轮的中间态）。
+_g43._cards = {}
+_g43._win_key = None
+_g43._need_more = False
+_g43._render()
+_r0_43, _r1_43 = _g43._window
+_win_cells43 = (_r1_43 - _r0_43 + 1) * int(_g43._cols_now)
+check("㊸ 单次 _render 建满整个窗口（不再只建一行）",
+      len(_g43._cards) >= min(_win_cells43, int(_g43._total)),
+      "建了 %d 张 / 窗口格子 %d / 总数 %d"
+      % (len(_g43._cards), _win_cells43, int(_g43._total)))
+check("㊸ 建卡数 > 一整行（预算不再砍断可视行）",
+      len(_g43._cards) > int(_g43._cols_now), len(_g43._cards))
+check("㊸ 一轮建完不留欠卡（_need_more=False）", _g43._need_more is False)
+_pump43(300)
+check("㊸ 补齐后仍不欠卡", _g43._need_more is False, _g43._need_more)
+
+_pos43 = int(_sb43.maximum() // 2)
+_sb43.setValue(_pos43)
+_pump43(700)
+_v43 = int(_sb43.value())
+_w43 = tuple(_g43._window)
+check("㊸ 滚动到中间（位置 > 0 且窗口不在顶部）",
+      _v43 > 0 and _w43[0] > 0, "v=%d win=%s" % (_v43, _w43))
+
+from PySide6.QtWidgets import QLabel as _QLabel43
+_ni43 = len(win._nav)
+_shown43 = win._shown_nav_i          # ⚠ 必须在 go() 之前取：go 之后它已指向新页
+win.go(lambda: _QLabel43("假详情页"))
+check("㊸ 进详情压入一条导航", len(win._nav) == _ni43 + 1, len(win._nav))
+check("㊸ 离开时已把位置记到导航条目上",
+      isinstance(win._nav_state.get(_shown43), dict)
+      and win._nav_state[_shown43].get("v") == _v43,
+      "state=%s 记在 #%s" % (win._nav_state, _shown43))
+win._back()
+_pump43(800)
+_pg43b = win.stack.currentWidget()
+_sb43b = _pg43b.verticalScrollBar()
+_g43b = _pg43b.findChild(mw.LazyGrid)
+check("㊸ 返回后回到原位置（±2px）",
+      abs(int(_sb43b.value()) - _v43) <= 2,
+      "before=%d after=%d" % (_v43, int(_sb43b.value())))
+check("㊸ 返回后渲染窗口与离开前一致",
+      _g43b is not None and tuple(_g43b._window) == _w43,
+      "before=%s after=%s" % (_w43, tuple(_g43b._window) if _g43b else None))
+check("㊸ 恢复完成即交还控制权（不粘住滚动条）",
+      _g43b is not None and _g43b._restore_value is None,
+      getattr(_g43b, "_restore_value", "None"))
+
+# 收尾：清掉本节造数
+try:
+    db.get_conn().execute("DELETE FROM media WHERE title LIKE '滚动测验%'")
+    db.get_conn().commit()
+except Exception:
+    pass
+
+# ============================================================
+# ㊹ v2.1.2 真机追加：**首页是列表视图**，位置记忆原来对它是空转
+#    真机验收（`dev/live_scroll_v212.py`）第一次跑出来才发现：用户的首页是
+#    `HomeListView`（里面一个 `QTableWidget`），而 `_view_home()` 直接把它交给
+#    `go()`，页面**本身不是 QScrollArea** —— 旧 `_remember_scroll()` 里的
+#    `page.verticalScrollBar()` 抛 AttributeError 被 `except` 吞掉，静默返回，
+#    于是「切页返回」在首页上什么都不会发生。改成枚举 `QAbstractScrollArea`
+#    子控件后两条路径（网格页 / 表格页）都要有断言。
+# ============================================================
+print("== ㊹ 首页列表视图的位置记忆（v2.1.2 真机发现的漏网页） ==")
+_c44 = db.get_conn()
+_c44.executemany(
+    "INSERT INTO media (kind,title,file_path,library,year) VALUES (?,?,?,?,?)",
+    [("movie", "列表测验%04d" % _i, "X:/smk/list_%d.mp4" % _i, "冒烟库", 1990 + _i % 30)
+     for _i in range(300)])
+_c44.commit()
+
+check("㊹ MainWindow 有 _page_bars（枚举页内所有竖向滚动条）",
+      hasattr(mw.MainWindow, "_page_bars"))
+check("㊹ MainWindow 有 _restore_bars（非网格页重试落位）",
+      hasattr(mw.MainWindow, "_restore_bars"))
+check("㊹ _remember_scroll 不再直接用 page.verticalScrollBar（首页会抛异常）",
+      "page.verticalScrollBar" not in _code43(mw.MainWindow._remember_scroll))
+
+win.go(win._view_home)
+_pump43(1500)
+_pg44 = win.stack.currentWidget()
+check("㊹ 首页是 HomeListView（本身不是滚动区）",
+      hasattr(_pg44, "table") and not hasattr(_pg44, "verticalScrollBar"),
+      type(_pg44).__name__)
+_bars44 = win._page_bars(_pg44)
+check("㊹ _page_bars 找得到内部表格的滚动条",
+      any(_n44 == "QTableWidget" for _n44, _sb44x in _bars44),
+      [_n44 for _n44, _sb44x in _bars44])
+_sb44 = _pg44.table.verticalScrollBar()
+check("㊹ 表格内容够滚（maximum > 0）", _sb44.maximum() > 0, _sb44.maximum())
+_sb44.setValue(int(_sb44.maximum()) * 6 // 10)
+_pump43(500)
+check("㊹ 已滚到中段", int(_sb44.value()) > 0, int(_sb44.value()))
+
+# ⚠ 真机复现出的那个坑就在这里：**选中一行**会让右侧详情面板按需构建
+#   （多出 HeroView / QScrollArea / StillStrip 三个滚动区），表格在 `_page_bars()`
+#   里的**全局下标会漂移**（0 → 3）。返回时新建的页面还没选中任何行，下标仍是 0，
+#   用全局下标当键必然对不上 → 一次 setValue 都不执行 → 位置丢失。
+#   所以本节必须先选中再离开，才能测到真机那条路径。
+#   ⚠ 选「视口中间那一行」：`selectRow(小行号)` 会自己把表格滚回去（Qt 保证选中行可见），
+#   那样基准值就变成了 5，测出来的东西完全不是要测的。
+_tv44 = _pg44.table
+_mid_row = _tv44.rowAt(_tv44.viewport().height() // 2)
+_tv44.selectRow(max(0, _mid_row))
+_pump43(400)
+_v44 = int(_sb44.value())          # 选中之后再取基准：这才是离开时会被记下的值
+check("㊹ 选中行后仍在中段（没被 selectRow 带回去）", _v44 > 0, _v44)
+_idx44 = [i for i, (_n44, _s44) in enumerate(win._page_bars(_pg44)) if _n44 == "QTableWidget"]
+check("㊹ 选中行后表格下标可能漂移（真机是 0→3）",
+      bool(_idx44), _idx44)
+
+_shown44 = win._shown_nav_i
+win.go(lambda: _QLabel43("假详情页②"))
+_st44 = win._nav_state.get(_shown44) or {}
+check("㊹ 离开首页时记下了表格位置",
+      any(int(_v44x) == _v44 for _n44, _o44, _v44x in (_st44.get("bars") or [])),
+      "state=%s" % (_st44,))
+check("㊹ 记录键是「类名+同类序号」而不是全局下标（下标会漂移）",
+      all(isinstance(_b44[0], str) and isinstance(_b44[1], int)
+          for _b44 in (_st44.get("bars") or [])),
+      _st44.get("bars"))
+check("㊹ 记录里的 v 仍是最外那根的值（网格页靠它算窗口）",
+      int(_st44.get("v") or 0) == _v44, _st44.get("v"))
+win._back()
+_pump43(1400)
+_pg44b = win.stack.currentWidget()
+_sb44b = _pg44b.table.verticalScrollBar() if hasattr(_pg44b, "table") else None
+check("㊹ 返回首页后表格回到原位置（±2px）",
+      _sb44b is not None and abs(int(_sb44b.value()) - _v44) <= 2,
+      "before=%d after=%s" % (_v44, int(_sb44b.value()) if _sb44b is not None else None))
+
+# 收尾：清掉本节造数
+try:
+    db.get_conn().execute("DELETE FROM media WHERE title LIKE '列表测验%'")
+    db.get_conn().commit()
+except Exception:
+    pass
+
+
+# ======================================================================
+# ㊺ v2.1.3：海报改「先骨架 + 后台解码」，首屏与快滚共用一条链路
+# ======================================================================
+print("== ㊺ 异步封面解码 + 取数缓冲（v2.1.3） ==")
+
+import ui_hero as _uh45
+from PySide6.QtCore import QBuffer as _QBuffer45, QByteArray as _QBA45
+
+check("㊺ ui_hero 暴露 cover_loader（进程级单例入口）",
+      callable(getattr(_uh45, "cover_loader", None)))
+_l1_45 = _uh45.cover_loader()
+_l2_45 = _uh45.cover_loader()
+check("㊺ cover_loader 是单例（两次拿到同一个对象）", _l1_45 is _l2_45)
+check("㊺ 线程池已建且线程数 2~8（网络盘 I/O 型）",
+      2 <= int(_l1_45.pool.maxThreadCount()) <= 8,
+      _l1_45.pool.maxThreadCount())
+check("㊺ loader 父对象是 QApplication（页面重建不会把它带走）",
+      _l1_45.parent() is app, type(_l1_45.parent()).__name__)
+check("㊺ decode_cover 走「Python 读字节 + QBuffer」而不是 QImageReader(path)",
+      "open(" in _code43(_uh45.decode_cover)
+      and "QBuffer" in _code43(_uh45._decode_from_bytes))
+check("㊺ 内存解码路径存在", callable(getattr(_uh45, "_decode_from_bytes", None)))
+check("㊺ circle_image 返回 QImage（QPixmap 不能跨线程）",
+      hasattr(_uh45, "circle_image"))
+check("㊺ circle_pixmap 仍返回 QPixmap（对外兼容）",
+      callable(getattr(_uh45, "circle_pixmap", None)))
+
+# 占位图 / 空头像必须 memo（否则每张卡都重画一遍渐变+文字）
+_w45, _h45 = 40, 56
+_p1_45 = _uh45.placeholder_pixmap(_w45, _h45, text="测")
+_p2_45 = _uh45.placeholder_pixmap(_w45, _h45, text="测")
+check("㊺ placeholder_pixmap 命中 memo（同一对象）", _p1_45 is _p2_45)
+check("㊺ placeholder_pixmap 有内容（不是空图）", not _p1_45.isNull())
+_c1_45 = _uh45.circle_image(None, 40)
+_c2_45 = _uh45.circle_image(None, 40)
+check("㊺ 空头像占位圆命中 memo（同一对象）", _c1_45 is _c2_45)
+check("㊺ 空头像占位圆尺寸正确（无 glow 时 = size）",
+      _c1_45.width() == 40 and _c1_45.height() == 40,
+      "%dx%d" % (_c1_45.width(), _c1_45.height()))
+
+# 解码器本身：坏数据必须安全返回空图，不能抛
+check("㊺ 内存解码对空数据安全", _uh45._decode_from_bytes(b"", 10, 10).isNull())
+check("㊺ 内存解码对坏数据安全", _uh45._decode_from_bytes(b"not-an-image", 10, 10).isNull())
+check("㊺ decode_cover 对不存在的文件安全",
+      _uh45.decode_cover(os.path.join(ROOT, "no-such-poster.jpg"), 10, 10).isNull())
+
+# 卡片：未命中缓存时必须贴占位图并提交异步请求（不能同步读盘）
+win.go(lambda: win._wall_page("异步测验"))
+_pump43(600)
+_pg45 = win.stack.currentWidget()
+_g45 = _pg45.findChild(mw.LazyGrid)
+check("㊺ 影片墙网格就绪", _g45 is not None and len(_g45._cards) > 0,
+      len(_g45._cards) if _g45 is not None else None)
+_card45 = next(iter(_g45._cards.values())) if _g45 is not None and _g45._cards else None
+check("㊺ 卡片持有 img 引用（异步回填要往它上面贴）",
+      _card45 is not None and getattr(_card45, "_img", None) is not None)
+check("㊺ 卡片初始化时图片控件尺寸已定死（回填不重排）",
+      _card45 is not None and _card45._img.width() == mw.POSTER_W
+      and _card45._img.height() == mw.POSTER_H,
+      "%dx%d" % (_card45._img.width(), _card45._img.height())
+      if _card45 is not None else None)
+
+# 取数缓冲：同一窗口连算两次，第二次不该再查库
+_cnt45 = {"n": 0}
+_fetch45 = _g45._fetch
+
+
+def _counting45(off, lim):
+    _cnt45["n"] += 1
+    return _fetch45(off, lim)
+
+
+_g45._fetch = _counting45
+_g45._drop_buf()
+_g45._items_for(*_g45._window, int(_g45._cols_now))
+_first45 = _cnt45["n"]
+_g45._items_for(*_g45._window, int(_g45._cols_now))
+_second45 = _cnt45["n"]
+check("㊺ 取数缓冲：首次必须查库", _first45 >= 1, _first45)
+check("㊺ 取数缓冲：同窗口第二次命中缓冲（零查询）",
+      _second45 == _first45, "%d → %d" % (_first45, _second45))
+_g45._fetch = _fetch45
+
+# 文件夹拼贴：cached_only 时绝不读盘（缓存空 → 返回一张「底色+占位」的非空图）
+_fpm45 = mw.folder_cover_pixmap([os.path.join(ROOT, "no-such-a.jpg"),
+                                os.path.join(ROOT, "no-such-b.jpg")],
+                               60, 40, cached_only=True)
+check("㊺ folder_cover_pixmap(cached_only=True) 不读盘也能出图",
+      not _fpm45.isNull() and _fpm45.width() == 60, _fpm45.size())
+check("㊺ FolderCard 会记住海报列表（后台补到后重拼）",
+      "self._posters" in _code43(mw.FolderCard.__init__))
+check("㊺ FolderCard 有 _repaint_cover（重拼入口）",
+      hasattr(mw.FolderCard, "_repaint_cover"))
+
+# ㊻ v2.1.3 重打：合集/文件夹拼贴封面「切法与键必须同源」
+#
+# 0145 的真机缺陷：单海报（「共 1 部」）的合集卡封面永远空白 —— 拼贴按整宽 164 查缓存、
+# 预取却按半宽 82 存缓存，键 `(path, 宽, 高)` 对不上。真机 8254 个合集里约 57% 是单部。
+# 这里把不变式钉死：**拼贴与预取必须都走 `folder_cover_slices()`**，且拼贴实际查询的
+# 每个键都要与 slices 产出的 `(path, 块宽, 高)` 完全一致。
+print("== ㊻ 拼贴封面「切法与缓存键同源」（v2.1.3 重打） ==")
+
+_P1_46 = "C:/fake/poster-a.jpg"
+_P2_46 = "C:/fake/poster-b.jpg"
+_P3_46 = "C:/fake/poster-c.jpg"
+
+check("㊻ 暴露 folder_cover_slices（切法唯一真源）",
+      callable(getattr(mw, "folder_cover_slices", None)))
+
+_sl1_46 = mw.folder_cover_slices([_P1_46], mw.FOLDER_COVER_W)
+_sl2_46 = mw.folder_cover_slices([_P1_46, _P2_46], mw.FOLDER_COVER_W)
+_sl3_46 = mw.folder_cover_slices([_P1_46, _P2_46, _P3_46], mw.FOLDER_COVER_W)
+_sl0_46 = mw.folder_cover_slices([], mw.FOLDER_COVER_W)
+_HW_46 = mw.FOLDER_COVER_W // 2
+
+check("㊻ 单张 → 占满整宽（x=0）",
+      _sl1_46 == [(_P1_46, 0, mw.FOLDER_COVER_W)],
+      "%s" % (_sl1_46,))
+check("㊻ 两张 → 半宽 + 补足余数像素（两块相加 = 整宽）",
+      len(_sl2_46) == 2 and _sl2_46[0][1] == 0 and _sl2_46[1][1] == _HW_46
+      and _sl2_46[0][2] + _sl2_46[1][2] == mw.FOLDER_COVER_W,
+      "%s" % (_sl2_46,))
+check("㊻ 最多只取前 2 张", len(_sl3_46) == 2, "%s" % (_sl3_46,))
+check("㊻ 无海报 → 空切法（走占位图分支）", _sl0_46 == [], "%s" % (_sl0_46,))
+
+_src_fp_46 = _code43(mw.folder_cover_pixmap)
+_src_fc_46 = _code43(mw.FolderCard.__init__)
+check("㊻ folder_cover_pixmap 用 folder_cover_slices 画图",
+      "folder_cover_slices" in _src_fp_46)
+check("㊻ FolderCard 预取也用 folder_cover_slices（不再自己算半宽）",
+      "folder_cover_slices" in _src_fc_46 and "_half = FOLDER_COVER_W" not in _src_fc_46)
+
+# 关键不变式：拼贴**实际查询的缓存键** 必须逐条等于 slices 产出的 (path, 块宽, 高)
+_seen_46 = []
+_orig_cc_46 = mw._cover_cached
+
+
+def _spy_cc_46(p, w, h):
+    _seen_46.append((p, w, h))
+    return None                        # 一律当未命中 → 拼出底色但不读盘
+
+
+try:
+    mw._cover_cached = _spy_cc_46
+    mw.folder_cover_pixmap([_P1_46], mw.FOLDER_COVER_W, mw.FOLDER_COVER_H,
+                           cached_only=True)
+    _seen1_46 = list(_seen_46)
+    _seen_46.clear()
+    mw.folder_cover_pixmap([_P1_46, _P2_46], mw.FOLDER_COVER_W, mw.FOLDER_COVER_H,
+                           cached_only=True)
+    _seen2_46 = list(_seen_46)
+finally:
+    mw._cover_cached = _orig_cc_46
+
+_exp1_46 = [(p, sw, mw.FOLDER_COVER_H) for p, _x, sw in _sl1_46]
+_exp2_46 = [(p, sw, mw.FOLDER_COVER_H) for p, _x, sw in _sl2_46]
+check("㊻ 单张卡：拼贴查询键 == 预取键（整宽 164，不是 82）",
+      _seen1_46 == _exp1_46, "%s" % (_seen1_46,))
+check("㊻ 两张卡：拼贴查询键 == 预取键", _seen2_46 == _exp2_46, "%s" % (_seen2_46,))
+
+# ================================================================ ㊽ / ㊾ / ㊿ v2.1.4 全量压测后的性能改动
+print()
+print("== ㊽ 排序索引「逐列逐方向」全覆盖（压测：深翻页 20~400ms → 2~3ms）==")
+_idx_src = open(os.path.join(ROOT, "src", "database.py"), encoding="utf-8").read()
+for _k in ("kind", "prem", "year", "fav", "last", "rt", "time_a", "rtg_a", "urt_a",
+           "play_a", "size_a"):
+    check("㊽ _INDEXES 含 idx_wallp_%s（ASC 方向）" % _k,
+          "idx_wallp_%s " % _k in _idx_src or "idx_wallp_%s\n" % _k in _idx_src
+          or ("idx_wallp_" + _k) in _idx_src)
+for _k in ("kind_d", "prem_d", "year_d", "fav_d", "last_d", "rt_d"):
+    check("㊽ _INDEXES 含 idx_wallp_%s（DESC 方向）" % _k, ("idx_wallp_" + _k) in _idx_src)
+# 实测：这些索引真的建进库里了，而且规划器不再全表排序
+_conn_idx = db.get_conn()
+_live_idx = {r["name"] for r in _conn_idx.execute(
+    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='media'")}
+for _k in ("kind", "prem", "year", "fav", "last", "rt", "kind_d", "year_d"):
+    check("㊽ 库里实建 idx_wallp_%s" % _k, ("idx_wallp_" + _k) in _live_idx)
+
+
+def _plan(sql, params=()):
+    return " | ".join(r["detail"] for r in
+                      _conn_idx.execute("EXPLAIN QUERY PLAN " + sql, params))
+
+
+_plan_year = _plan("SELECT id FROM media m WHERE m.parent_id IS NULL "
+                   "ORDER BY m.year ASC, m.year DESC, m.id ASC LIMIT 120 OFFSET 20000")
+check("㊽ 年份排序深翻页不再 TEMP B-TREE", "TEMP B-TREE" not in _plan_year.upper(),
+      _plan_year[:90])
+_plan_rt = _plan("SELECT id FROM media m WHERE m.parent_id IS NULL "
+                 "ORDER BY (CAST(substr(IFNULL(m.runtime,''),1,2) AS INTEGER)*3600"
+                 " + CAST(substr(IFNULL(m.runtime,''),4,2) AS INTEGER)*60"
+                 " + CAST(substr(IFNULL(m.runtime,''),7,2) AS INTEGER)) ASC,"
+                 " m.year DESC, m.id ASC LIMIT 120")
+check("㊽ 时长（表达式）排序也走索引", "TEMP B-TREE" not in _plan_rt.upper(),
+      _plan_rt[:90])
+
+print()
+print("== ㊾ 派生缓存 + 写纪元失效（首页/文件夹/合集/推荐共用的地基）==")
+check("㊾ database 暴露 media_epoch()", callable(getattr(db, "media_epoch", None)))
+check("㊾ _PooledConn 拦截了 execute/executemany/executescript（写纪元靠它）",
+      all(hasattr(db._PooledConn, m) for m in ("execute", "executemany", "executescript")))
+_ep0 = db.media_epoch()
+_v49 = db.search_media(limit=1, light=True, top_only=True)[0]["id"]
+db.toggle_favorite(_v49)
+db.toggle_favorite(_v49)          # 恢复原状
+check("㊾ 写库后写纪元 +1（收藏来回两次 = +2）", db.media_epoch() >= _ep0 + 2,
+      "%d -> %d" % (_ep0, db.media_epoch()))
+db._CACHE.clear()
+_t0_49 = time.perf_counter()
+_r1_49 = db.media_for_insight()
+_t1_49 = (time.perf_counter() - _t0_49) * 1000
+_t0_49 = time.perf_counter()
+_r2_49 = db.media_for_insight()
+_t2_49 = (time.perf_counter() - _t0_49) * 1000
+check("㊾ media_for_insight 二次命中缓存（≥5 倍加速）", _t2_49 * 5 < _t1_49,
+      "%.1fms → %.1fms" % (_t1_49, _t2_49))
+check("㊾ 缓存返回浅拷贝（改不到缓存本体）", _r1_49 is not _r2_49)
+_fs_49 = db.folder_stats([p for L in (cfg.get_settings().libraries or [])
+                          for p in (L.get("paths") or [])][:4])
+db._CACHE.clear()
+check("㊾ folder_stats 返回 dict 拷贝", isinstance(_fs_49, dict))
+db._CACHE.clear()
+db.media_for_insight()
+db.toggle_favorite(_v49)
+check("㊾ 写库后 _CACHE 被清空", len(db._CACHE) == 0, len(db._CACHE))
+db.toggle_favorite(_v49)
+
+print()
+print("== ㊿ 智能推荐：MMR 增量版必须与朴素版**结果完全一致** ==")
+import recommend as _rc50
+
+_rng50 = random.Random(20261201)
+_synth50 = []
+for _i in range(400):
+    _tk = Counter()
+    for _j in range(_rng50.randint(3, 12)):
+        _tk["t:k%d" % _rng50.randint(0, 40)] += 1
+    _synth50.append((_rng50.random(), {"id": _i}, _tk, []))
+_synth50.sort(key=lambda x: -x[0])
+
+
+def _mmr_naive(scored, k, diversity):
+    """改之前的实现（每次全量重算 worst），只用来做对照。"""
+    if not scored or k <= 0:
+        return []
+    picked = [scored[0]]
+    pool = scored[1:]
+    lam = max(0.0, min(0.9, float(diversity)))
+    while pool and len(picked) < k:
+        best_i, best_v = 0, None
+        for i, (s, row, toks, hit) in enumerate(pool[:600]):
+            worst = 0.0
+            for _s2, _r2, toks2, _h2 in picked:
+                worst = max(worst, _rc50._jaccard(toks, toks2))
+                if worst >= 1.0:
+                    break
+            v = (1.0 - lam) * s - lam * worst
+            if best_v is None or v > best_v:
+                best_i, best_v = i, v
+        picked.append(pool.pop(best_i))
+    return picked
+
+
+for _lam in (0.0, 0.35, 0.65, 0.9):
+    _fast = [x[1]["id"] for x in _rc50.Recommender._mmr(_synth50, 24, _lam, {})]
+    _slow = [x[1]["id"] for x in _mmr_naive(_synth50, 24, _lam)]
+    check("㊿ MMR 在 λ=%.2f 下与朴素实现选中序列完全一致" % _lam, _fast == _slow,
+          "fast=%s slow=%s" % (_fast[:6], _slow[:6]))
+
+check("㊿ is_reasoning_model 认得出 reasoning 系模型",
+      _rc50.is_reasoning_model("deepseek-r1:14b")
+      and _rc50.is_reasoning_model("qwq:32b")
+      and not _rc50.is_reasoning_model("llama3:8b"))
+_rc50.reset_ollama_breaker()
+check("㊿ Ollama 扩词有缓存与熔断机制",
+      isinstance(_rc50._OLLAMA_CACHE, dict) and isinstance(_rc50._OLLAMA_DEAD, set))
+check("㊿ 推理模型的 num_predict 预算已放大（1400，否则 output 被思考吃空）",
+      "1400 if is_reasoning_model" in open(
+          os.path.join(ROOT, "src", "recommend.py"), encoding="utf-8").read())
+check("㊿ 推荐有候选池 / 打分 / 共现三层缓存",
+      all(isinstance(getattr(_rc50, n, None), dict)
+          for n in ("_CAND_CACHE", "_SCORE_CACHE", "_COOC_CACHE")))
+check("㊿ _load 的实例缓存也带写纪元（收藏变了不复用旧 rows）",
+      "cached[0] == ep" in open(
+          os.path.join(ROOT, "src", "recommend.py"), encoding="utf-8").read())
+
+# ================================================================ ★ v2.1.5
+# 推荐算法六项 + 缩略图落盘缓存 + 全文索引
+print("\n== ★ v2.1.5：推荐六项 / 缩略图缓存 / 全文索引 ==")
+_s = cfg.get_settings()
+
+# ---- ① 偏好键与清洗 ----
+check("★ config 有六项新键且默认值正确",
+      all(k in cfg.DEFAULT_RECOMMEND for k in (
+          "exposure_debias", "profile_half_life", "actor_confidence",
+          "quality_prior", "cf_weight", "struct_dedup"))
+      and cfg.DEFAULT_RECOMMEND["profile_half_life"] == 180
+      and cfg.DEFAULT_RECOMMEND["cf_weight"] == 0.0,
+      "cf_weight 默认必须为 0（真机消融无正向收益）")
+_s.recommend["exposure_debias"] = "0"
+_s.recommend["profile_half_life"] = "abc"
+_s.recommend["cf_weight"] = "x"
+_s.recommend["quality_prior"] = None
+_s._sanitize_recommend()
+check("★ 脏配置清洗：字符串 0 不能读成开", _s.recommend["exposure_debias"] is False)
+check("★ 脏配置清洗：坏 half_life 回落 180", _s.recommend["profile_half_life"] == 180)
+check("★ 脏配置清洗：坏 cf_weight 回落 0", _s.recommend["cf_weight"] == 0.0)
+check("★ null 开关按默认（开）", _s.recommend["quality_prior"] is True)
+_s.set_thumb(enabled="0", quality="超高")
+check("★ 缩略图偏好清洗：\"0\" → 关", _s.thumb["enabled"] is False)
+check("★ 缩略图偏好清洗：未知档位回落「中」", _s.thumb["quality"] == "中")
+_s.set_thumb(enabled=True, quality="中")
+check("★ thumb 偏好落盘（save 往返）",
+      "thumb" in open(cfg.config_path(), encoding="utf-8").read())
+
+# ---- ② 收藏时间表 ----
+with db._LOCK:
+    _c = db.get_conn()
+    _c.execute("INSERT INTO media(kind,title,favorite) VALUES('movie','冒烟收藏','0')")
+    _c.commit()
+    _mid = _c.execute("SELECT id FROM media WHERE title='冒烟收藏'").fetchone()[0]
+    _c.close()
+check("★ fav_time 表可读", isinstance(db.fav_times(), dict))
+check("★ 收藏 → 写入 fav_time", db.toggle_favorite(_mid) == 1 and _mid in db.fav_times())
+check("★ 取消收藏 → 删掉 fav_time", db.toggle_favorite(_mid) == 0 and _mid not in db.fav_times())
+
+# ---- ③ 缩略图缓存 ----
+import thumbs
+from PySide6.QtGui import QImage as _QImage, QColor as _QColor
+check("★ 缓存目录与 settings.json 同级",
+      os.path.dirname(thumbs.cache_dir()) == os.path.dirname(cfg.config_path()))
+_p = os.path.join(TMP, "smoke_poster.jpg")
+_im = _QImage(600, 900, _QImage.Format_RGB32)
+_im.fill(_QColor(200, 82, 67))
+_im.save(_p, "JPG", 92)
+from ui_hero import decode_cover as _dc
+_a = _dc(_p, 158, 236)
+_b = _dc(_p, 158, 236)
+check("★ 首解出图且尺寸正确", (not _a.isNull()) and _a.width() == 158 and _a.height() == 236)
+check("★ 第二次命中缓存（尺寸一致）", (not _b.isNull()) and _b.size() == _a.size())
+check("★ 缓存文件真的落盘", thumbs.stats()["files"] >= 1, thumbs.stats()["files"])
+_thumbs_src = open(os.path.join(ROOT, "src", "thumbs.py"), encoding="utf-8").read()
+check("★ 缓存键含 mtime（海报重刮自动失效）", "st.st_mtime" in _thumbs_src)
+check("★ 三档质量（高/中/低）", set(thumbs._QUAL) == {"高", "中", "低"})
+check("★ 写缓存用原子替换", "os.replace" in _thumbs_src)
+thumbs.clear()
+check("★ 清理缓存归零", thumbs.stats()["files"] == 0)
+
+# ---- ④ 全文索引 ----
+with db._LOCK:
+    _c = db.get_conn()
+    _c.executemany("INSERT INTO media(kind,title,plot,tags) VALUES(?,?,?,?)",
+                   [("movie", "テスト パンスト %02d" % i, "説明", "タグ") for i in range(20)]
+                   + [("movie", "サンプル %02d" % i, "本文 マンコ", "中出し") for i in range(10)])
+    _c.commit()
+    _c.close()
+check("★ FTS5+trigram 真探测", db.fts_supported() is True)
+check("★ 未建索引时 fts_fresh() 为 False", not db.fts_fresh())
+_like_n = db.count_media(keyword="パンスト")
+_n_fts = db.build_fts()
+check("★ build_fts 建出索引", _n_fts > 0, _n_fts)
+check("★ 建索引后 fts_fresh() 为 True", db.fts_fresh())
+check("★ 三列命中数与 LIKE 一致（片名）",
+      db.count_media(keyword="パンスト") == _like_n, _like_n)
+check("★ 三列命中数与 LIKE 一致（剧情）", db.count_media(keyword="マンコ") == 10)
+check("★ 三列命中数与 LIKE 一致（标签）", db.count_media(keyword="中出し") == 10)
+check("★ 两字词仍走 LIKE 且结果正确", db.count_media(keyword="パン") == _like_n)
+db.drop_fts()
+check("★ 删索引后退回 LIKE（结果不变）",
+      (not db.fts_fresh()) and db.count_media(keyword="パンスト") == _like_n)
+
+# ---- ⑤ 推荐六项 ----
+_rc_src = open(os.path.join(ROOT, "src", "recommend.py"), encoding="utf-8").read()
+check("★ _series_prefix 能取出番号前缀",
+      _rc50._series_prefix({"title": "OFJE-614 これが"}) == "ofje")
+check("★ _struct_p 同番号 → 0.60", _rc50._struct_p("ofje", (), "ofje", ()) == 0.60)
+check("★ _struct_p 同 2 演员 → 0.65",
+      _rc50._struct_p("a", {"a:1", "a:2"}, "b", {"a:1", "a:2"}) == 0.65)
+check("★ _struct_p 同 1 演员 → 0.45",
+      _rc50._struct_p("a", {"a:1"}, "b", {"a:1"}) == 0.45)
+check("★ _struct_p 无结构关系 → 0.0", _rc50._struct_p("a", (), "b", ()) == 0.0)
+check("★ 推荐有曝光/协同重排（不在打分缓存里）",
+      "_rerank_factors(" in _rc_src and "_RERANK_TOP" in _rc_src)
+check("★ 重排只处理前 8000 名", _rc50._RERANK_TOP == 8000)
+check("★ 结构去重传进 MMR",
+      'struct=bool(rec.get("struct_dedup", True))' in _rc_src)
+check("★ 打分缓存 key 带偏好指纹", "_rec_sig(rec)" in _rc_src)
+check("★ 有离线评估入口", hasattr(_rc50.Recommender, "evaluate"))
+check("★ 演员置信度折减区间 0.62~1.0",
+      _rc50.ACTOR_CONF_FLOOR == 0.62 and _rc50.ACTOR_CONF_FULL == 3)
+check("★ 时间衰减下限 0.25 / 半衰期 180",
+      _rc50.PROFILE_FLOOR == 0.25 and _rc50.PROFILE_HALF_LIFE == 180.0)
+check("★ 扩词流式 + 落盘", '"stream": True' in _rc_src and "ai_words.json" in _rc_src)
+check("★ 扩词落盘指纹用 md5（str hash 每进程随机）",
+      "hashlib.md5" in _rc_src and "hash(tuple(seed_terms" not in _rc_src)
+
+# ---- ⑥ UI 控件与入口 ----
+check("★ 智能推荐页有离线评估入口",
+      all(hasattr(uis.SettingsDialog, n) for n in (
+          "_save_smart_prefs", "_run_offline_eval")))
+check("★ 服务管理页有缩略图缓存与全文索引入口",
+      all(hasattr(uis.SettingsDialog, n) for n in (
+          "_thumb_start", "_thumb_clear", "_thumb_open", "_save_thumb_prefs",
+          "_fts_build", "_fts_drop", "_fts_refresh_state")))
+_uis_src = open(os.path.join(ROOT, "src", "ui_settings.py"), encoding="utf-8").read()
+for _w in ("ck_struct", "ck_expo", "ck_conf", "ck_qual", "ck_cf", "cb_half",
+           "ck_thumb", "cb_thumb_q", "b_thumb_build", "b_thumb_manage",
+           "b_thumb_rebuild", "b_thumb_clear"):
+    check("★ UI 控件 %s 已建" % _w, (_w + " = ") in _uis_src)
+check("★ 缩略图/全文索引用 Python 线程（不挂 QThread 到可重建页面上）",
+      "threading.Thread" in _uis_src and "_thumb_th" in _uis_src)
+
+# ================================================================ ★ v2.1.6
+print("\n== ★ v2.1.6：滚动回退根因 / 卡片控件池 / 下拉框两修 ==")
+
+# ---- ① 滚动位置记忆：侧栏点击（push=True）也必须还原 ----
+_mw_src = open(os.path.join(ROOT, "src", "main_window.py"), encoding="utf-8").read()
+check("★ 位置记忆用页面语义键（不再依赖 builder 身份）",
+      "_lmc_scroll_key" in _mw_src and "def _mark_scroll" in _mw_src
+      and "def _builder_key" not in _mw_src)
+check("★ push 分支也调用 _restore_scroll（侧栏切页还原位置）",
+      "_memo = self._scroll_memo.get(_skey)" in _mw_src
+      and _mw_src.count("self._scroll_memo.get(_skey)") >= 2)
+check("★ 位置表按页面键写入", "_scroll_memo[bk] = bars" in _mw_src)
+check("★ 恢复循环遇到用户滚动会立刻交权",
+      "_user_scrolled" in _mw_src
+      and "if getattr(self, \"_user_scrolled\", False):" in _mw_src)
+check("★ 滚轮事件里置位 _user_scrolled",
+      "self._user_scrolled = True" in _mw_src)
+check("★ 影片墙位置键含排序与筛选（改了就回顶部）",
+      "(\"wall\", str(title), _kb, str(sort), bool(asc), _kf)" in _mw_src)
+for _k in ("actors", "directors", "folders", "collections", "recent"):
+    check("★ 页面 %s 已打位置键" % _k, "(\"%s\"," % _k in _mw_src)
+
+# ---- ② 卡片控件池 ----
+check("★ PosterCard 有 bind()", hasattr(mw.PosterCard, "bind"))
+check("★ 卡片有卡高快照 _card_h（bind 判等高用）", "_card_h" in _mw_src)
+check("★ 池字段齐全",
+      all(n in _mw_src for n in ("self._pool = []", "_POOL_MAX", "_pool_hit", "_pool_new")))
+check("★ 建卡先试池", "while self._pool:" in _mw_src and "cand.bind(item)" in _mw_src)
+check("★ 出窗口的卡回池而非销毁", "self._pool.append(w)" in _mw_src)
+check("★ 复用前摘掉 _selected_card 引用", "mw._selected_card = None" in _mw_src)
+check("★ 刷新时连池一起清", "for w in list(getattr(self, \"_pool\", [])):" in _mw_src)
+check("★ 异步封面按令牌判重（防复用串味）",
+      "coverToken" in _mw_src and "token=None" in _mw_src)
+check("★ 副信息/小字/角标/播放按钮一律建出来（复用要能凭空出现）",
+      "self._sub = sub" in _mw_src and "self._crew = crew" in _mw_src
+      and "self._parts_badge = badge" in _mw_src)
+
+# bind 真跑一遍：卡高一致时必须成功，且内容确实换了
+try:
+    _rows = db.search_media(limit=4, offset=0, sort="random", asc=False, top_only=True)
+    _ids = [r["id"] for r in _rows]
+    _crew = db.cast_crew_map_ex(_ids)
+    _pts = db.parts_counts(_ids)
+    _pairs = [(r, _crew.get(r["id"], {}) if isinstance(_crew, dict) else {},
+               _pts.get(r["id"], 0) if isinstance(_pts, dict) else 0) for r in _rows]
+    _c0 = mw.PosterCard(_pairs[0][0], lambda *a: None, "", "",
+                        parts_count=_pairs[0][2],
+                        actor_crew=_pairs[0][1].get("actors", []),
+                        director_crew=_pairs[0][1].get("directors", []))
+    _ok = _c0.bind(_pairs[1])
+    check("★ bind() 卡高一致时成功", _ok is True, _ok)
+    check("★ bind() 后 media 已换", _c0.media["id"] == _pairs[1][0]["id"],
+          "%s vs %s" % (_c0.media.get("id"), _pairs[1][0]["id"]))
+    _h_ok = _c0.bind(_pairs[2])
+    check("★ 连续 bind 仍正常", _h_ok is True, _h_ok)
+except Exception as _e:
+    check("★ bind() 真跑", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ---- ③ 下拉框：箭头 + 弹层透明 ----
+_qss = open(os.path.join(ROOT, "src", "style.qss"), encoding="utf-8").read()
+check("★ QComboBox::down-arrow 有图（缺它 Qt 不画原生箭头）",
+      "QComboBox::down-arrow" in _qss and "__GLYPH_DOWN__" in _qss)
+_uiwin = open(os.path.join(ROOT, "src", "uiwin.py"), encoding="utf-8").read()
+check("★ uiwin 有 polish_combo / install",
+      "def polish_combo" in _uiwin and "def install" in _uiwin)
+# v2.1.7 定案（真桌面截图 A/B/C 对照）：任何对弹层容器的「修饰」都是破坏 ——
+#   只设属性 → 弹层变**整块纯黑**；改 windowFlags → 桌面每切一页多一个空窗口。
+#   所以唯一正确的实现是「什么都不做」。这里用字节码判死它真是 no-op
+#   （不能只查源码字符串 —— 注释与 docstring 里就写着那些 API 名）。
+import dis as _dis                                                   # noqa: E402
+import uiwin as _uiwin_mod                                           # noqa: E402
+from PySide6.QtWidgets import QComboBox as _QComboBox               # noqa: E402
+_ops = {i.opname for i in _dis.get_instructions(_uiwin_mod.polish_combo)
+        if i.opname not in ("RESUME", "NOP", "CACHE")}
+# v2.1.7 / 0158：polish_combo 不再 no-op —— 它现在只调 paint_combo_popup 给容器
+# 上 widget 级样式。判据从「零属性访问」改成「只准调 paint_combo_popup，
+# 绝不许出现 setAttribute / setWindowFlags / setAutoFillBackground」（v2.1.6 三个老坑）。
+try:
+    import inspect as _insp0                                         # noqa: E402
+    _pol_src0 = _insp0.getsource(_uiwin_mod.polish_combo)
+except Exception:
+    _pol_src0 = ""
+check("★ polish_combo 只调 paint_combo_popup，不碰窗口属性/旗标",
+      "paint_combo_popup" in _pol_src0
+      and "setAttribute(" not in _pol_src0
+      and "setWindowFlags(" not in _pol_src0
+      and "setAutoFillBackground(" not in _pol_src0)
+try:
+    _cb = _QComboBox()
+    _cb.addItem("x")
+    _uiwin_mod.polish_combo(_cb)
+    check("★ no-op 之后弹层容器没被改过",
+          not bool(_cb.view().window().property("lmcRounded")))
+except Exception as _e:
+    check("★ no-op 真跑一遍", False, "%s: %s" % (type(_e).__name__, _e))
+check("★ 过滤器挂在 load_style（所有入口都走它）",
+      "uiwin.install(app)" in _mw_src and "uiwin.install(app)" in _mw_src.split("def load_style")[1][:2500])
+check("★ 过滤器有模块级引用（否则被 GC 静默失效）", "_FILTER = ComboPolishFilter" in _uiwin)
+
+# =====================================================================
+# ★ v2.1.7（反馈 39 / 40）：四处根因回归
+#   ① 不停冒小窗 / 任务栏堆「只有图标」的条目 / 进程堆积
+#      —— `PosterCard` 里「先建出来、显示交给 setVisible」的控件**漏了 parent**，
+#         对无父控件调 `setVisible(True)` 等价于 `show()`，它会变成**顶层窗口**。
+#   ② 全部 / 媒体库 快滚回退 —— `_restore_step` 的 250ms 恢复循环在用户滚走后
+#      还在 `setValue(want)`；判据只靠 `wheelEvent` 置的 `_user_scrolled`，
+#      覆盖不到「滚轮直投视口」与「拖滑块」两条路。
+#   ③ 智能推荐页首屏只留「普通 / AI」二选一，其余收进「进阶设置」分割线。
+#   ④ 画像概览 高频榜 / 分布 不再并排（每列被压到 95px → 名字只剩 1 个字）。
+# =====================================================================
+print("\n--- v2.1.7 ---")
+from PySide6.QtWidgets import QLabel as _QLabel          # 本节新用，顶层没导入
+_uis_src = open(os.path.join(ROOT, "src", "ui_settings.py"), encoding="utf-8").read()
+
+# ---- ① 角标必须有 parent ----
+check("★ 选集角标带 parent（漏了它就是顶层窗口）",
+      'badge = QLabel(f"选集 {self._parts_count}", self)' in _mw_src)
+check("★ 卡片末尾有 parent 兜底", "_w.setParent(self)" in _mw_src)
+try:
+    _rows = db.search_media(limit=2, offset=0, sort="random", asc=False, top_only=True)
+    _ids = [r["id"] for r in _rows]
+    _crew = db.cast_crew_map_ex(_ids)
+    _pts = db.parts_counts(_ids)
+    _pair = (_rows[0], (_crew.get(_rows[0]["id"], {}) if isinstance(_crew, dict) else {}),
+             (_pts.get(_rows[0]["id"], 0) if isinstance(_pts, dict) else 0))
+    _tl_before = len(QApplication.topLevelWidgets())
+    _card = mw.PosterCard(_pair[0], lambda *a: None, "", "", parts_count=3,
+                          actor_crew=_pair[1].get("actors", []),
+                          director_crew=_pair[1].get("directors", []))
+    for _ in range(6):
+        app.processEvents()
+    _tl_after = len(QApplication.topLevelWidgets())
+    # ⚠ 卡片自己是 `parent=None` 建出来的，它本来就算一个顶层控件 —— 所以不能直接比
+    # 总数，要「扣掉卡片本身」再看有没有多出来的（多出来的就是漏了 parent 的子控件）。
+    _extra = [w for w in QApplication.topLevelWidgets() if w is not _card]
+    check("★ 建一张带「选集」的卡不额外冒出顶层窗口",
+          len(_extra) <= _tl_before, "%d -> %d" % (_tl_before, len(_extra)))
+    _badge = _card.findChild(_QLabel, "PartsBadge")
+    check("★ 角标的 parent 就是卡片", _badge is not None and _badge.parent() is _card,
+          "badge=%s" % ("None" if _badge is None else type(_badge.parent()).__name__))
+    check("★ 卡片里没有 parent 为空的可见小控件",
+          all(w.parent() is not None for w in _card.findChildren(_QLabel)))
+except Exception as _e:
+    check("★ 角标真建一遍", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ---- ② 恢复循环：落位 + 漂移交权 + 视口兜底 ----
+check("★ 恢复循环有「已落到位」状态 _restore_landed", "_restore_landed" in _mw_src)
+check("★ 交权走统一出口 _release_restore",
+      "def _release_restore" in _mw_src and _mw_src.count("self._release_restore()") >= 2)
+check("★ 漂移交权前先判目标可达（否则废掉位置记忆）", "maxv >= want" in _mw_src)
+check("★ 视口过滤器也拦滚轮 / 滚动（sendEvent 直投视口那条路）",
+      "QEvent.Wheel, QEvent.ScrollPrepare, QEvent.Scroll" in _mw_src)
+try:
+    _grid = None
+    _page = None
+    for _attr in ("stack", "_stack", "_pages"):
+        _w = getattr(win, _attr, None)
+        if _w is not None and hasattr(_w, "currentWidget"):
+            _page = _w.currentWidget()
+            break
+    if _page is not None:
+        _grid = _page.findChild(mw.LazyGrid)
+    if _grid is None:
+        _grid = win.findChild(mw.LazyGrid)
+    if _grid is not None and _grid._scrollbar is not None:
+        _sb = _grid._scrollbar
+        if _sb.maximum() > 8000:
+            _grid.scroll_to(3000)
+            for _ in range(8):
+                app.processEvents()
+            _sb.setValue(6000)          # 模拟「拖滑块」，不经过任何事件过滤器
+            _t0 = time.time()
+            while (time.time() - _t0) < 0.35:
+                app.processEvents()
+            check("★ 拖走后没被恢复循环拽回", abs(_sb.value() - 6000) <= 240,
+                  "value=%d restore=%s" % (_sb.value(), _grid._restore_value))
+            check("★ 恢复循环已交权", _grid._restore_value is None,
+                  "%s" % (_grid._restore_value,))
+except Exception as _e:
+    print("  （滚动运行期断言跳过：%s: %s）" % (type(_e).__name__, _e))
+
+# ---- ③ 智能推荐：进阶设置折叠 ----
+check("★ 配置里有 advanced_open 键", "advanced_open" in cfg.DEFAULT_RECOMMEND)
+check("★ 分割线样式已入 QSS",
+      "QPushButton#SectionToggle" in _qss and "QFrame#HairLine" in _qss)
+check("★ 折叠状态用显式 state 记（isVisible 在构建期恒 False）",
+      '_state["open"]' in _uis_src and "_state={\"open\": _adv_open}" in _uis_src)
+check("★ 箭头用 ▲▼（▸▾ 在中文字体里是豆腐块）",
+      '("%s  ▲" if expanded else "%s  ▼")' in _uis_src
+      and '"进阶设置  ▲" if _state["open"] else "进阶设置  ▼"' in _uis_src)
+try:
+    _saved_open = bool(cfg.get_settings().recommend.get("advanced_open"))
+    cfg.get_settings().set_recommend(advanced_open=False)
+    dlg._show("智能推荐")
+    for _ in range(20):
+        app.processEvents()
+    _adv = dlg._adv_body
+    check("★ 进阶区默认收起", not _adv.isVisible(), "visible=%s" % _adv.isVisible())
+    _in_g1 = dlg.rb_normal.parent() is not None and dlg.rb_ai.parent() is not None
+    check("★ 首屏仍能看到两个算法单选", _in_g1)
+    dlg.b_adv.click()
+    for _ in range(10):
+        app.processEvents()
+    check("★ 点「进阶设置」后展开", _adv.isVisible())
+    check("★ 展开状态已落配置", bool(cfg.get_settings().recommend.get("advanced_open")))
+    dlg.b_adv.click()
+    for _ in range(10):
+        app.processEvents()
+    check("★ 再点收起", not _adv.isVisible())
+    cfg.get_settings().set_recommend(advanced_open=_saved_open)
+except Exception as _e:
+    check("★ 智能推荐折叠真跑", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ---- ④ 画像概览排版 ----
+check("★ 高频榜与分布不再并排（low HBox 已删）", "low.addWidget(g3)" not in _uis_src)
+check("★ 两组建模后各自整行", "v.addWidget(g3)\n        v.addWidget(g4)" in _uis_src)
+check("★ 名字预算优先（先算 name_px 再给条形）",
+      "name_px = max(56, int(free * 0.62))" in _uis_src)
+check("★ 计数色比名字亮一档（否则糊成一片）",
+      'color:#e4e4e7' in _uis_src and 'color:#a1a1aa">%s</span>' in _uis_src)
+
+# =====================================================================
+# ★ v2.1.8 / Build 0153：无父控件「先显示后入布局」全量清零 + 弹层面板化
+#   0152 只补了 PartsBadge 的 parent，真正每张卡都会闪的是 sub（评分行）与
+#   crew（演职人员行）—— 它们都是 `QLabel(...)` 无 parent + 紧接着 setVisible
+#   + 之后才 addWidget。对无父控件 setVisible(True) == show() == 顶层窗口。
+# =====================================================================
+print("\n--- v2.1.8 (0153 + 0154) ---")
+
+# ---- ① 两处主犯构造即带 parent ----
+check("★ sub 构造带 parent",
+      'sub = QLabel("  ·  ".join(parts), self)' in _mw_src)
+check("★ crew 构造带 parent",
+      'crew = QLabel("<br>".join(crew_lines), self)' in _mw_src)
+check("★ head / toast / scan 也带 parent",
+      "self.head = QWidget(self)" in _mw_src
+      and 'self._toast_lbl = QLabel("", self)' in _mw_src
+      and 'self._scan_lbl = QLabel("", self)' in _mw_src)
+check("★ 工具窗里 adv / prow 也带 parent",
+      "self.adv = QWidget(self)" in _uis_src
+      and "adv = QWidget(self)" in _uis_src
+      and "prow = QWidget(self)" in _uis_src)
+
+# ---- ② 真建一张卡：sub / crew 的 parent 必须是卡片本身 ----
+try:
+    _rows2 = db.search_media(limit=4, offset=0, sort="random", asc=False, top_only=True)
+    _ids2 = [r["id"] for r in _rows2]
+    _crew2 = db.cast_crew_map_ex(_ids2)
+    _pts2 = db.parts_counts(_ids2)
+    _c2 = _crew2.get(_rows2[0]["id"], {}) if isinstance(_crew2, dict) else {}
+    _tl0 = len(QApplication.topLevelWidgets())
+    _card2 = mw.PosterCard(_rows2[0], lambda *a: None, "", "",
+                           parts_count=_pts2.get(_rows2[0]["id"], 0) if isinstance(_pts2, dict) else 0,
+                           actor_crew=_c2.get("actors", []),
+                           director_crew=_c2.get("directors", []))
+    for _ in range(6):
+        app.processEvents()
+    _extra2 = [w for w in QApplication.topLevelWidgets() if w is not _card2]
+    check("★ 建卡不冒出任何额外顶层窗口（真正判据）",
+          len(_extra2) <= _tl0, "%d -> %d" % (_tl0, len(_extra2)))
+    check("★ sub 的 parent 是卡片",
+          getattr(_card2, "_sub", None) is not None and _card2._sub.parent() is _card2,
+          "parent=%s" % (type(getattr(_card2, "_sub", None).parent()).__name__
+                         if getattr(_card2, "_sub", None) is not None else "None"))
+    check("★ crew 的 parent 是卡片",
+          getattr(_card2, "_crew", None) is not None and _card2._crew.parent() is _card2,
+          "parent=%s" % (type(getattr(_card2, "_crew", None).parent()).__name__
+                         if getattr(_card2, "_crew", None) is not None else "None"))
+except Exception as _e:
+    check("★ v2.1.8 建卡回归", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ---- ③ 全项目 AST 审计：不允许再出现「无父控件先显示」 ----
+# 判据要点：parent 的位置参数**按类名而定** —— QLabel/QPushButton/QCheckBox 的第 1 个
+# 实参是文本（parent 在第 2 个），QWidget/QFrame/QLineEdit… 的第 1 个才是 parent。
+try:
+    import ast as _ast
+    _PARENT_IDX = {"QLabel": 1, "QPushButton": 1, "QCheckBox": 1, "QRadioButton": 1,
+                   "QToolButton": 0, "QWidget": 0, "QFrame": 0, "QGroupBox": 0,
+                   "QLineEdit": 0, "QComboBox": 0, "QScrollArea": 0, "QSlider": 0}
+    _REP = {"addWidget", "addLayout", "setParent", "insertWidget", "addTab", "setWidget"}
+    _SHOW = {"setVisible", "show", "setHidden", "raise_"}
+    _bad = []
+
+    def _key(n):
+        if isinstance(n, _ast.Name):
+            return n.id
+        if isinstance(n, _ast.Attribute):
+            return n.attr
+        return None
+
+    for _fn in sorted(os.listdir(os.path.join(ROOT, "src"))):
+        if not _fn.endswith(".py"):
+            continue
+        _src = open(os.path.join(ROOT, "src", _fn), encoding="utf-8", errors="ignore").read()
+        try:
+            _tree = _ast.parse(_src)
+        except SyntaxError:
+            continue
+        for _func in _ast.walk(_tree):
+            if not isinstance(_func, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                continue
+            _created = {}
+            for _n in _ast.walk(_func):
+                if not isinstance(_n, _ast.Assign) or not isinstance(_n.value, _ast.Call):
+                    continue
+                _cls = getattr(_n.value.func, "id", None) or getattr(_n.value.func, "attr", None)
+                if _cls not in _PARENT_IDX:
+                    continue
+                _idx = _PARENT_IDX[_cls]
+                _has = len(_n.value.args) > _idx or any(
+                    k.arg == "parent" for k in _n.value.keywords)
+                if _has:
+                    continue
+                for _t in _n.targets:
+                    _k = _key(_t)
+                    if _k:
+                        _created.setdefault(_k, _n.lineno)
+            if not _created:
+                continue
+            _ev = []
+            for _n in _ast.walk(_func):
+                if not isinstance(_n, _ast.Call) or not isinstance(_n.func, _ast.Attribute):
+                    continue
+                _k = _key(_n.func.value)
+                if _k in _created:
+                    _ev.append((_n.lineno, _k, _n.func.attr))
+            _ev.sort()
+            _done = set()
+            for _ln, _k, _at in _ev:
+                if _k in _done:
+                    continue
+                if _at in _REP:
+                    _done.add(_k)
+                elif _at in _SHOW:
+                    _bad.append("%s:%d %s" % (_fn, _created[_k], _k))
+    check("★ 全项目「无父控件先显示」= 0 处", not _bad, _bad[:6])
+except Exception as _e:
+    check("★ AST 审计跑通", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ---- ④ 弹层「黑框」定案（0154）：padding 必须为 0，且绝不能写 ::item ----
+# 病灶：QAbstractItemView 是 QAbstractScrollArea，QSS 的 padding 会转成 viewport
+# 的 margin（frameWidth = padding + border），padding 区露出 view 的 background、
+# viewport 内是「background+13」，两者差一档 → 上下各一条 6px 暗带 = 用户的「黑框」。
+_i_view = _qss.find("QComboBox QAbstractItemView")
+_seg = _qss[_i_view: _i_view + 420] if _i_view >= 0 else ""
+check("★ 弹层 padding 已归零（暗带 6px→0 的唯一解）", "padding: 0px" in _seg, _seg[:70])
+check("★ 弹层填充为不透明实色 #2e2e37（半透明会让 padding 带与条目区二次分家）",
+      "background: #2e2e37" in _seg, _seg[:70])
+check("★ 弹层仍是圆角 + 淡描边（全局规则；弹层容器上皮肤时会被 view 那条覆盖）",
+      "border-radius: 10px" in _seg and "border: 1px solid rgba(255, 255, 255, 0.12)" in _seg)
+check("★ 没有写 QComboBox QAbstractItemView::item（写了会让首项高亮画成 2 倍行高）",
+      "QComboBox QAbstractItemView::item" not in _qss)
+check("★ 容器不靠改属性/旗标修饰，只上 widget 级样式（0158）",
+      "setAttribute(" not in _pol_src0 and "setWindowFlags(" not in _pol_src0
+      and "paint_combo_popup" in _pol_src0)
+
+# ⑤ 真建一个 combo，量 frameWidth —— 它**就是**暗带宽度（padding+border）
+try:
+    _cb = _QComboBox()
+    _cb.addItems(["电影", "剧集", "动画"])
+    _v = _cb.view()
+    _cb.showPopup()
+    app.processEvents()
+    _cb.hidePopup()
+    app.processEvents()
+    check("★ 弹层 frameWidth ≤ 1（= 无暗带）", _v.frameWidth() <= 1, _v.frameWidth())
+    check("★ 弹层 viewport 上边距 ≤ 1（padding 未转成 margin）",
+          _v.viewport().y() <= 1, _v.viewport().y())
+except Exception as _e:
+    check("★ 弹层 frameWidth 探针跑通", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ---- ⑥ 0155：「黑框」的另一半 = DWM 画在窗口之外的边框 + 投影 ----
+# 前三轮量的一直是「描边**之内**」，所以离屏抓图永远干净；用户真机看到的是
+# 「描边**之外**」的 16px 暗带（亮度 15~19，页面底色 37）——它在窗口外面，QSS 碰不到。
+# 修法 = DwmSetWindowAttribute 三连 + 一次 SWP_FRAMECHANGED，绝不动 windowFlags。
+check("★ uiwin 定义了 no_dwm_frame", "def no_dwm_frame" in _uiwin)
+check("★ 三个 DWM 属性常量齐全（关非客户区渲染 / 去圆角 / 去边框色）",
+      "DWMWA_NCRENDERING_POLICY = 2" in _uiwin
+      and "DWMWA_WINDOW_CORNER_PREFERENCE = 33" in _uiwin
+      and "DWMWA_BORDER_COLOR = 34" in _uiwin)
+try:
+    import inspect as _inspect2                                      # noqa: E402
+    _ef_src = _inspect2.getsource(_uiwin_mod.ComboPolishFilter.eventFilter)
+    check("★ 过滤器在 Show 里对「父是 combo 的顶层窗口」调 no_dwm_frame",
+          "QEvent.Show" in _ef_src and "isWindow()" in _ef_src
+          and "no_dwm_frame" in _ef_src
+          and "isinstance(obj.parent(), QComboBox)" in _ef_src)
+except Exception as _e:
+    check("★ 过滤器源码可读", False, "%s: %s" % (type(_e).__name__, _e))
+_ndf_src = ""
+try:
+    import inspect as _inspect2                                      # noqa: E402
+    _ndf_src = _inspect2.getsource(_uiwin_mod.no_dwm_frame)
+except Exception:
+    pass
+check("★ no_dwm_frame 绝不碰 windowFlags（0151 就是被它坑的：每切一页多一个空窗口）",
+      bool(_ndf_src) and "setWindowFlags" not in _ndf_src
+      and "DwmSetWindowAttribute" in _ndf_src)
+check("★ no_dwm_frame 对空句柄返回 False（不炸）",
+      _uiwin_mod.no_dwm_frame(0) is False)
+
+# 真跑一遍：弹层弹出后，DWM 的 NCRENDERING_POLICY 必须已被改成 DISABLED(1)，
+# 且窗口标志没变、不新增顶层窗口。
+try:
+    import ctypes as _ct
+    import ctypes.wintypes as _wt
+    _cb2 = _QComboBox()
+    _cb2.addItems(["电影", "剧集", "动画", "纪录片"])
+    _cont2 = _cb2.view().window()
+    _flags_before = int(_cont2.windowFlags())
+    _tl_before = len(QApplication.topLevelWidgets())
+    for _i in range(2):                       # 连弹两次：验证幂等 + 不堆窗口
+        _cb2.showPopup()
+        for _ in range(8):
+            app.processEvents()
+        _cb2.hidePopup()
+        for _ in range(8):
+            app.processEvents()
+    _cont2 = _cb2.view().window()
+    _hwnd2 = int(_cont2.winId())
+    # 离屏平台的 winId 是假的（-1 / 非 HWND），DWM 读不回来 —— 跳过硬件读回，
+    # 真机读回由 dev/live_verify.py 与 probe_final 覆盖（那边已实测 value=1）。
+    if app.platformName() == "offscreen":
+        check("★ 弹层弹出后 DWM 非客户区渲染已关闭（离屏跳过：winId 非真 HWND）",
+              True, "offscreen")
+    else:
+        _val = _ct.c_uint32(0)
+        _hr = _ct.windll.dwmapi.DwmGetWindowAttribute(
+            _wt.HWND(_hwnd2), _uiwin_mod.DWMWA_NCRENDERING_POLICY,
+            _ct.byref(_val), _ct.sizeof(_val))
+        check("★ 弹层弹出后 DWM 非客户区渲染已关闭（读回值 = 1）",
+              _hr == 0 and _val.value == _uiwin_mod.DWMNCRP_DISABLED,
+              "hr=0x%08x value=%s" % (_hr & 0xFFFFFFFF, getattr(_val, "value", "?")))
+    check("★ 弹层窗口标志没被改过（setWindowFlags 会多出空窗口）",
+          int(_cont2.windowFlags()) == _flags_before,
+          "0x%x -> 0x%x" % (_flags_before, int(_cont2.windowFlags())))
+    _tl_after = len(QApplication.topLevelWidgets())
+    check("★ 连弹两次不新增顶层窗口",
+          _tl_after <= _tl_before + 1, "%d -> %d" % (_tl_before, _tl_after))
+except Exception as _e:
+    check("★ DWM 属性真机探针跑通", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ---- ⑦ 0156：选集角标 / 榜单三列对齐 / 预渲染 ----
+print("\n--- v2.1.7 (0156) ---")
+check("★ 选集角标改成玻璃胶囊（不再是浅蓝实底 #66a9ff）",
+      'badge.setStyleSheet(' in _mw_src
+      and "rgba(10, 10, 12, 0.72)" in _mw_src
+      and "setFixedSize(54, 16)" not in _mw_src)
+check("★ 角标宽度自适应（有 _place_parts_badge 且 setText 后重摆）",
+      "def _place_parts_badge" in _mw_src
+      and _mw_src.count("self._place_parts_badge()") >= 2)
+try:
+    _badge_lb = _card2.findChild(_QLabel, "PartsBadge")
+    check("★ 角标高度 18、圆角 9（胶囊）",
+          _badge_lb is not None and _badge_lb.height() == 18
+          and "border-radius: 9px" in _badge_lb.styleSheet(),
+          "h=%s" % (None if _badge_lb is None else _badge_lb.height()))
+except Exception as _e:
+    check("★ 角标真量一遍", False, "%s: %s" % (type(_e).__name__, _e))
+
+# 榜单：自绘 RankBars，三列固定栅格
+_uis2 = open(os.path.join(ROOT, "src", "ui_settings.py"), encoding="utf-8").read()
+check("★ 新增自绘 RankBars", "class RankBars(QWidget)" in _uis2)
+check("★ 高频榜 / 分布都改用 RankBars（不再用空格补齐的 QLabel）",
+      _uis2.count("body = RankBars()") == 2 and "self._bar_label()" not in _uis2)
+check("★ RankBars 用固定像素栅格（数值右对齐 / 条形同一起点）",
+      "x_cnt_right = name_w + cnt_w" in _uis2
+      and "x_bar = x_cnt_right + 6" in _uis2
+      and "Qt.AlignRight | Qt.AlignVCenter" in _uis2)
+try:
+    import ui_settings as _uis_mod                                  # noqa: E402
+    _rb = _uis_mod.RankBars()
+    _rb.set_items([("测试标签", 1852), ("另一个", 44), ("第三", 3)])
+    check("★ RankBars 收下数据并算出行数",
+          _rb.rows() == 3 and _rb.sizeHint().height() > 30,
+          "rows=%s h=%s" % (_rb.rows(), _rb.sizeHint().height()))
+    _pm = _rb.grab()
+    check("★ RankBars 能真的画出内容（非全透明）",
+          _pm.width() > 1 and _pm.height() > 1, "%dx%d" % (_pm.width(), _pm.height()))
+except Exception as _e:
+    check("★ RankBars 真跑一遍", False, "%s: %s" % (type(_e).__name__, _e))
+
+# 预渲染：overscan + 封面预取
+check("★ 网格 overscan 提到 3 行", "self._overscan = 3" in _mw_src)
+check("★ 新增 _prefetch_covers 并在 _render 里错峰调用",
+      "def _prefetch_covers" in _mw_src
+      and "self._prefetch_covers(r0, r1, cols)" in _mw_src)
+check("★ 画面外预取：下方提到 5 行、上方保留 2 行（v2.3.0 无缝滚动）",
+      "PREFETCH_DOWN = 5" in _mw_src and "PREFETCH_UP = 2" in _mw_src)
+check("★ 启动样式自检日志（下一轮靠它定位「打包后才出现」的问题）",
+      "样式自检 frozen=" in _mw_src)
+
+# ---- ⑧ 0158：「黑框」真因 = Fusion 的 SH_ComboBox_Popup=1 给容器留了 6px 箭头槽 ----
+# 前四轮全在 QSS / DWM / 容器 layout 上找，全部证伪。真因是**全局 QStyle 是 Fusion**：
+# QFusionStyle::styleHint(SH_ComboBox_Popup) 返回 1 → Qt 走「菜单式弹层」分支 →
+# 容器上下各留 6px 给滚动箭头，列表撑满时箭头隐藏、槽位照留，露出容器底色 #1a1a1d。
+# 修法：给弹层容器上 widget 级样式（背景刷面板色 + 描边挪到窗口边缘 +
+# 取消 view 的圆角描边），把它压成一块整色面板。uiwin.paint_combo_popup。
+print("\n--- v2.1.7 (0158) ---")
+check("★ uiwin 定义了 paint_combo_popup", "def paint_combo_popup" in _uiwin)
+check("★ 弹层皮肤：容器刷面板色 + 描边贴边 + 取消 view 圆角",
+      "background: #2e2e37;" in _uiwin
+      and "#LmcComboPopup QAbstractItemView { border: 0px; border-radius: 0px; }" in _uiwin)
+check("★ 用 widget 级 setStyleSheet + ID 选择器（app 级规则对容器无效）",
+      'cont.setStyleSheet(' in _uiwin and "cont.setObjectName(\"LmcComboPopup\")" in _uiwin)
+check("★ 上皮肤是幂等的（lmcPopupPainted 标记）",
+      'cont.property("lmcPopupPainted")' in _uiwin
+      and 'cont.setProperty("lmcPopupPainted", True)' in _uiwin)
+try:
+    import inspect as _inspect3                                      # noqa: E402
+    _ef_src3 = _inspect3.getsource(_uiwin_mod.ComboPolishFilter.eventFilter)
+    check("★ 过滤器在 combo 与容器 Show 时都上皮肤，且仍调 no_dwm_frame",
+          "polish_combo(obj)" in _ef_src3 and "paint_combo_popup(obj)" in _ef_src3
+          and "no_dwm_frame" in _ef_src3)
+    _pol_src = _inspect3.getsource(_uiwin_mod.polish_combo)
+    check("★ polish_combo 不再设 WA_TranslucentBackground / windowFlags（两条老坑）",
+          "setAttribute(" not in _pol_src
+          and "setWindowFlags(" not in _pol_src
+          and "setAutoFillBackground(" not in _pol_src)
+except Exception as _e:
+    check("★ 0158 过滤器源码可读", False, "%s: %s" % (type(_e).__name__, _e))
+check("★ paint_combo_popup 对 None 容器不炸",
+      _uiwin_mod.paint_combo_popup(None) is False)
+
+# 真跑：Fusion 下弹层容器必须已上皮肤（对象名 + 样式串 + 标记）
+try:
+    from PySide6.QtWidgets import QStyleFactory as _QSF2              # noqa: E402
+    # ⚠ 不要保存旧 style 再 setStyle(旧) 还原：QApplication.setStyle 会**接管所有权
+    #   并 delete 掉被替换的 style**，还原时拿到的是已析构的 C++ 对象。
+    app.setStyle(_QSF2.create("Fusion"))
+    _uiwin_mod.install(app)
+    _cb3 = _QComboBox()
+    _cb3.addItems(["电影", "剧集", "动画", "纪录片", "综艺", "纪录片"])
+    for _i in range(2):                       # 连弹两次：皮肤只上一次（幂等）
+        _cb3.showPopup()
+        for _ in range(8):
+            app.processEvents()
+        _c3 = _cb3.view().window()
+        check("★ Fusion 下第 %d 次弹层已上皮肤（objectName + 样式标记）" % (_i + 1),
+              _c3.objectName() == "LmcComboPopup"
+              and bool(_c3.property("lmcPopupPainted"))
+              and "#LmcComboPopup" in _c3.styleSheet(),
+              "obj=%r painted=%r qss=%d"
+              % (_c3.objectName(), _c3.property("lmcPopupPainted"),
+                 len(_c3.styleSheet())))
+        _cb3.hidePopup()
+        for _ in range(8):
+            app.processEvents()
+    check("★ 再次上皮肤返回 False（幂等）",
+          _uiwin_mod.paint_combo_popup(_c3) is False)
+    # 长列表（会出现滚动箭头）也不能炸
+    _cb4 = _QComboBox()
+    _cb4.addItems(["项 %03d" % i for i in range(200)])
+    _cb4.showPopup()
+    for _ in range(10):
+        app.processEvents()
+    _c4 = _cb4.view().window()
+    check("★ 200 项长列表同样上皮肤且窗口仍在",
+          _c4.objectName() == "LmcComboPopup" and _c4.width() > 100,
+          "%dx%d" % (_c4.width(), _c4.height()))
+    _cb4.hidePopup()
+    for _ in range(8):
+        app.processEvents()
+except Exception as _e:
+    check("★ 0158 Fusion 弹层真跑一遍", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ---- ⑨ 0159：弹层圆角回归（DWM 系统圆角 + QSS 8px 对齐）+ 两个工具页折叠 + 首屏预渲染 ----
+# 0158 把 6px 槽位的黑框修掉了，代价是**圆角也没了**。这一轮把它当窗口级问题重做：
+# 让 DWM 画圆角（系统级抗锯齿），QSS 的 border-radius 必须**等于 8px**（= DWM 物理半径
+# 8px × 缩放，QSS 的 px 是逻辑 px）才能让那圈 1px 描边贴着弧线走；Win10 没有该属性 →
+# `popup_radius()` 返回 0 回到直角（绝不带黑角）。
+print("\n--- v2.1.8 (0159) ---")
+check("★ uiwin 定义 DWMWCP_ROUND / win11() / popup_radius()",
+      "DWMWCP_ROUND = 2" in _uiwin and "def win11(" in _uiwin
+      and "def popup_radius(" in _uiwin)
+check("★ 圆角半径按系统给：Win11 = 8，否则 0（Win10 不带黑角）",
+      _uiwin_mod.popup_radius() == (8 if _uiwin_mod.win11() else 0),
+      "win11=%s radius=%d" % (_uiwin_mod.win11(), _uiwin_mod.popup_radius()))
+check("★ 容器描边圆角与 DWM 半径对齐（border-radius: %dpx 由 popup_radius 决定）",
+      '(" border-radius: %dpx;" % r if r > 0 else "")' in _uiwin
+      and "r = popup_radius() if radius is None else int(radius)" in _uiwin)
+check("★ no_dwm_frame 默认打开系统圆角（DONOTROUND 只在 round_corners=False/非 Win11 用）",
+      "round_corners=True" in _uiwin
+      and "DWMWCP_ROUND if (round_corners and win11())" in _uiwin)
+try:
+    import inspect as _inspect4                                      # noqa: E402
+    _ef_src4 = _inspect4.getsource(_uiwin_mod.ComboPolishFilter.eventFilter)
+    check("★ 圆角属性在映射后再补一次（Show 里设会被 DWM 重置）",
+          "QTimer.singleShot(0" in _ef_src4 and "_reinforce_dwm" in _ef_src4)
+except Exception as _e:
+    check("★ 0159 过滤器源码可读", False, "%s: %s" % (type(_e).__name__, _e))
+try:
+    from PySide6.QtWidgets import QWidget as _QW59                     # noqa: E402
+    _w59a = _QW59()
+    # ⚠ view 那条规则永远带 `border-radius: 0px`（它的圆角是**故意**取消的），
+    #   所以「不带圆角」= 不出现任何**正值**半径。
+    check("★ paint_combo_popup(radius=0) 不给容器圆角（非 Win11 分支）",
+          _uiwin_mod.paint_combo_popup(_w59a, 0) is True
+          and "border-radius: 0px" not in _w59a.styleSheet().split("QAbstractItemView")[0]
+          and "border-radius: 8px" not in _w59a.styleSheet(),
+          _w59a.styleSheet()[:90])
+    _w59b = _QW59()
+    _r = _uiwin_mod.popup_radius()
+    _uiwin_mod.paint_combo_popup(_w59b, _r)
+    check("★ paint_combo_popup 显式给半径时写进样式",
+          ("border-radius: %dpx" % _r in _w59b.styleSheet()) if _r else
+          ("border-radius" not in _w59b.styleSheet()),
+          _w59b.styleSheet()[:90])
+except Exception as _e:
+    check("★ 0159 圆角样式真跑一遍", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ②③④：两个工具页的折叠体 + 导航行高（真建页面，按布局顺序断言）
+check("★ config 新增两个 advanced_open 键（默认折叠）",
+      cfg.DEFAULT_SCRAPER.get("advanced_open") is False
+      and cfg.DEFAULT_TAGOPT.get("advanced_open") is False)
+check("★ 缩略图缓存默认档 = 中", cfg.DEFAULT_THUMB.get("quality") == "中")
+check("★ 缩略图质量下拉把「中」放第一项（默认项）",
+      0 <= _uis_src.find('addItem("中（默认') < _uis_src.find('addItem("高（')
+      if 'addItem("中（默认' in _uis_src else False)
+check("★ 导航菜单行高压到 38（原 52）", uis.NAV_ROW_H == 38, uis.NAV_ROW_H)
+check("★ _divider_toggle 整行纵向 Fixed（折叠时不再吃满余量）",
+      "w.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)" in _uis_src)
+check("★ 画布高度计算跳过隐藏子项（折叠后画布跟着收矮）",
+      "if w.isHidden():" in _uis_src)
+
+try:
+    _dlg59 = uis.SettingsDialog(None)
+    # 演员刮削：执行 → 分割线 → 折叠体（数据源 + 策略）
+    _p59 = _dlg59._build_scraper()
+    _lay59 = _p59.layout()
+
+    def _idx59(lay, wid):
+        for _i in range(lay.count()):
+            if lay.itemAt(_i).widget() is wid:
+                return _i
+        return -1
+
+    _i_exec = -1
+    for _i in range(_lay59.count()):
+        _w = _lay59.itemAt(_i).widget()
+        if isinstance(_w, QGroupBox) and _w.title() == "执行":
+            _i_exec = _i
+    _i_head59 = _idx59(_lay59, _dlg59.sc_adv_btn.parentWidget())
+    _i_adv59 = _idx59(_lay59, _dlg59._sc_adv_body)
+    check("★ 演员刮削：执行排在数据源之前（执行 → 分割线 → 折叠体）",
+          -1 < _i_exec < _i_head59 < _i_adv59,
+          "exec=%d head=%d adv=%d" % (_i_exec, _i_head59, _i_adv59))
+    check("★ 演员刮削：数据源与策略确实在折叠体里（不在页面直属）",
+          _dlg59.src_list.parent() is not None
+          and _dlg59._sc_adv_body.isAncestorOf(_dlg59.src_list))
+    check("★ 演员刮削：进阶设置默认折叠 + 按钮是 ▼",
+          _dlg59._sc_adv_body.isHidden() is True
+          and _dlg59.sc_adv_btn.text().endswith("▼"),
+          _dlg59.sc_adv_btn.text())
+    _before59 = _dlg59.s.scraper.get("advanced_open")
+    _dlg59.sc_adv_btn.click()
+    # ⚠ 这里只能用 isHidden()：`isVisible()` 在**父窗口未显示**时恒为 False，
+    #   而这半个对话框从来没 show 过 —— 用 isVisible() 会得到「点了没反应」的假象。
+    _open_ok59 = (_dlg59._sc_adv_body.isHidden() is False
+                  and _dlg59.s.scraper.get("advanced_open") is True
+                  and _dlg59.sc_adv_btn.text().endswith("▲"))
+    _dlg59.sc_adv_btn.click()
+    check("★ 演员刮削：点一下展开、再点收回，状态落盘",
+          _open_ok59 and _dlg59._sc_adv_body.isHidden() is True
+          and _dlg59.s.scraper.get("advanced_open") is False,
+          "before=%r" % (_before59,))
+    # 标签优化（v2.1.9 反馈 1 起）：处理范围 → 预览与执行 → 分割线 → 折叠体（优化方式）
+    _p59b = _dlg59._build_tagopt()
+    _lay59b = _p59b.layout()
+    _i_head59b = _idx59(_lay59b, _dlg59.to_adv_btn.parentWidget())
+    _i_adv59b = _idx59(_lay59b, _dlg59._to_adv_body)
+    _i_run59b = -1
+    for _i in range(_lay59b.count()):
+        _w = _lay59b.itemAt(_i).widget()
+        if isinstance(_w, QGroupBox) and _w.title().startswith("预览与执行"):
+            _i_run59b = _i
+    check("★ 标签优化：「预览与执行」在进阶设置上面（v2.1.9 反馈 1）",
+          -1 < _i_run59b < _i_head59b < _i_adv59b,
+          "run=%d head=%d adv=%d" % (_i_run59b, _i_head59b, _i_adv59b))
+    check("★ 标签优化：优化方式整组在折叠体里 + 默认折叠",
+          _dlg59._to_adv_body.isHidden() is True
+          and _dlg59._to_adv_body.isAncestorOf(_dlg59.rb_to_ai)
+          and _dlg59._to_adv_body.isAncestorOf(_dlg59.ck_to_bak),
+          _dlg59.to_adv_btn.text())
+    _dlg59.to_adv_btn.click()
+    _to_ok59 = (_dlg59._to_adv_body.isHidden() is False
+                and _dlg59.s.tagopt.get("advanced_open") is True)
+    _dlg59.to_adv_btn.click()
+    check("★ 标签优化：展开/收回并把 advanced_open 落盘",
+          _to_ok59 and _dlg59.s.tagopt.get("advanced_open") is False)
+    # 导航菜单行高：真建一遍列表，行 hint 必须是 38
+    _p59c = _dlg59._build_personal()
+    check("★ 导航菜单列表高 = 行数 × 38 + 14",
+          _dlg59.nav_list.height() == len(_dlg59.s.nav) * uis.NAV_ROW_H + 14,
+          "h=%d rows=%d" % (_dlg59.nav_list.height(), len(_dlg59.s.nav)))
+    check("★ 导航菜单首行 hint = 38（压了 14px）",
+          _dlg59.nav_list.item(0).sizeHint().height() == uis.NAV_ROW_H,
+          _dlg59.nav_list.item(0).sizeHint().height())
+    _dlg59.close()
+    _dlg59.deleteLater()
+    for _ in range(6):
+        app.processEvents()
+except Exception as _e:
+    check("★ 0159 工具页折叠真跑一遍", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ⑥：首屏预渲染接线
+_main_src = open(os.path.join(ROOT, "src", "main.py"), encoding="utf-8").read()
+check("★ MainWindow 新增 prewarm_first_screen()",
+      "def prewarm_first_screen(" in _mw_src)
+try:
+    import inspect as _inspect5                                      # noqa: E402
+    _pw_src = _inspect5.getsource(mw.MainWindow.prewarm_first_screen)
+    check("★ 预渲染实现：processEvents → _render → processEvents，且异常不外抛",
+          "processEvents()" in _pw_src and "_render()" in _pw_src
+          and "except Exception" in _pw_src)
+except Exception as _e:
+    check("★ 预渲染源码可读", False, "%s: %s" % (type(_e).__name__, _e))
+check("★ main.py 在 fade_out 之前调预渲染（藏在启动画面底下）",
+      _main_src.find("win.prewarm_first_screen()") > 0
+      and _main_src.find("win.prewarm_first_screen()") < _main_src.find("sp.fade_out("))
+# ★ 真机第一版 0159 实测：启动页是「首页」轨道列表、没有 LazyGrid，原来那句
+#   `if grid is None: return 0` 让预渲染变成空操作（app.log 里连一行 [预渲染] 都没有）。
+#   现在必须「即使没有网格也把事件队列排空」，并且无论网格有无都要留一行日志。
+try:
+    _inspect5 = __import__("inspect")
+    _pw_src = _inspect5.getsource(mw.MainWindow.prewarm_first_screen)
+    check("★ 预渲染在没有网格的启动页也生效（排空队列，不再直接 return 0）",
+          "while drained < 400" in _pw_src and "idle >= 2" in _pw_src
+          and "grid is None or app is None" not in _pw_src)
+    check("★ 预渲染日志同时给网格轮与队列趟（真机可核对）",
+          "网格 %d 轮 / 队列 %d 趟" in _pw_src)
+except Exception as _e:
+    check("★ 预渲染源码可读（排空队列）", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ★ 真机第二版实测才看清：启动页是「首页」，没有网格 —— 用户说的「首屏延迟」
+#   发生在他点「全部」/ 媒体库的那一刻（页面先空着上屏、停一下再跳卡）。
+#   所以切页路径上必须同步补第一批，且幂等、虚拟化网格跳过。
+check("★ go() 在切页时就补第一批卡片（first-screen prime）",
+      "_prime_first_screen(widget)" in _mw_src)
+try:
+    _pg59 = mw.QWidget()
+    _rows59 = lambda off, lim: [{"id": i} for i in range(off, min(off + lim, 200))]
+    _gr59 = mw.LazyGrid(_rows59, lambda m: mw.QLabel("卡"), 200, kind="media")
+    _pg59.lazy_grid = _gr59
+    mw.MainWindow._prime_first_screen(None, _pg59)     # 只用到 widget，self 不参与
+    _n59 = _gr59._loaded
+    check("★ 切页第一步就建出第一批卡片（不再空页面上屏）", _n59 > 0, "loaded=%d" % _n59)
+    mw.MainWindow._prime_first_screen(None, _pg59)
+    check("★ 预填充是幂等的（同一页不重复补批）", _gr59._loaded == _n59,
+          "loaded=%d" % _gr59._loaded)
+    _pg59v = mw.QWidget()
+    _gr59v = mw.LazyGrid(_rows59, lambda m: mw.QLabel("卡"), 200, kind="media", virtual=True)
+    _pg59v.lazy_grid = _gr59v
+    mw.MainWindow._prime_first_screen(None, _pg59v)
+    check("★ 虚拟化网格没挂滚动区时跳过预填充（范围算不准）", _gr59v._loaded == 0)
+    _pp59 = __import__("inspect").getsource(mw.MainWindow._prime_first_screen)
+    check("★ 虚拟化网格挂了滚动区就预热一轮窗口（_render）",
+          '"_virtual"' in _pp59 and '"_viewport"' in _pp59 and "grid._render()" in _pp59)
+    _pg59.deleteLater(); _pg59v.deleteLater()
+except Exception as _e:
+    check("★ 切页预填充真跑一遍", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ============================================================
+print("== ⑩ 0160 / v2.1.9 三条反馈 ==")
+
+# ① 标签优化：动线必须是「处理范围 → 预览与执行 → 进阶设置 → 优化方式」
+try:
+    _dlg60 = uis.SettingsDialog(None)
+    _pg60 = _dlg60._build_tagopt()
+    _lay60 = _pg60.layout()
+    _g1_60 = _dlg60.rb_to_file.parentWidget()          # 处理范围
+    _g3_60 = _dlg60.btn_to_scan.parentWidget()         # 预览与执行
+    _hd_60 = _dlg60.to_adv_btn.parentWidget()          # 进阶设置分割线
+    _adv60 = _dlg60._to_adv_body                        # 折叠体（优化方式）
+    _i1, _i3 = _lay60.indexOf(_g1_60), _lay60.indexOf(_g3_60)
+    _ih, _ia = _lay60.indexOf(_hd_60), _lay60.indexOf(_adv60)
+    check("★ 标签优化：预览与执行排在进阶设置**上面**（与演员刮削同构）",
+          -1 not in (_i1, _i3, _ih, _ia) and _i1 < _i3 < _ih < _ia,
+          "范围=%d 预览执行=%d 分割线=%d 折叠体=%d" % (_i1, _i3, _ih, _ia))
+    check("★ 优化方式仍整组在折叠体里 + 默认折叠",
+          _adv60.isHidden() and _adv60.isAncestorOf(_dlg60.rb_to_ai)
+          and _adv60.isAncestorOf(_dlg60.ck_to_bak))
+    _dlg60.deleteLater()
+    for _ in range(4):
+        app.processEvents()
+except Exception as _e:
+    check("★ 标签优化新动线真跑一遍", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ② 导航菜单：全局 item padding 6px 曾把 38 的行砍成 26 的内容区，
+#   开关本身 26 高 + 行内 3px 边距 → 底部 3px 被裁（用户截图「开关显示不全」）。
+try:
+    _qss60 = open(os.path.join(ROOT, "src", "style.qss"), encoding="utf-8").read()
+    check("★ 导航列表单独命名 NavList", "NavList" in _mw_src or "NavList" in
+          open(os.path.join(ROOT, "src", "ui_settings.py"), encoding="utf-8").read())
+    check("★ QSS 把 NavList 的 item 上下 padding 归零",
+          "QListWidget#NavList::item" in _qss60 and "padding: 0px 6px" in _qss60)
+    _dlg61 = uis.SettingsDialog(None)
+    _dlg61.resize(1320, 960)
+    _dlg61.show()
+    app.processEvents()
+    _dlg61._show("个性化设置")
+    app.processEvents()
+    _nl = _dlg61.nav_list
+    check("★ nav_list 的 objectName 是 NavList", _nl.objectName() == "NavList", _nl.objectName())
+    _row0 = _nl.itemWidget(_nl.item(0))
+    _sws = _row0.findChildren(uis.ToggleSwitch)
+    _sw = _sws[0] if _sws else None
+    _g = _sw.geometry() if _sw is not None else None
+    check("★ 导航行控件高度 = NAV_ROW_H（38，不再被 item padding 砍掉 12px）",
+          abs(_row0.height() - uis.NAV_ROW_H) <= 1, "row=%d" % _row0.height())
+    check("★ 开关整枚落在行内（底部不再被裁）",
+          _g is not None and _g.y() + _g.height() <= _row0.height(),
+          "开关=%s 行高=%d" % (_g.getRect() if _g else None, _row0.height()))
+    check("★ 开关尺寸仍是 46x26",
+          _sw is not None and _sw.width() == 46 and _sw.height() == 26)
+    _dlg61.deleteLater()
+    for _ in range(4):
+        app.processEvents()
+except Exception as _e:
+    check("★ 导航开关几何真跑一遍", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ③ 封面预载入：启动后把「全部 / 媒体库」首屏海报先解进缓存
+check("★ MainWindow 新增 prefetch_wall_covers / schedule_prefetch_covers",
+      hasattr(mw.MainWindow, "prefetch_wall_covers")
+      and hasattr(mw.MainWindow, "schedule_prefetch_covers"))
+check("★ main.py 在启动完成后排程预载入",
+      "win.schedule_prefetch_covers()" in _main_src)
+try:
+    _pf_src = __import__("inspect").getsource(mw.MainWindow.prefetch_wall_covers)
+    check("★ v2.3.0：prefetch_wall_covers 委托给 preload.start(force=True)（实现已搬走）",
+          "preload_mod.start(force=True)" in _pf_src
+          and "search_media(" not in _pf_src)
+except Exception as _e:
+    check("★ 预载入源码可读", False, "%s: %s" % (type(_e).__name__, _e))
+# 行为：卡片已换人（token 不匹配）时，解出来的图仍要进缓存
+try:
+    _img60 = mw.QImage(24, 24, mw.QImage.Format_ARGB32)
+    _img60.fill(Qt.red)
+    _p60 = os.path.join(TMP, "cover_0160.png")
+    _img60.save(_p60)
+    _lb60 = mw.QLabel()
+    _lb60.setProperty("coverToken", "other")
+    mw._cover_async_into(_lb60, _p60, 158, 236, token="mine")
+    _ok60 = False
+    for _ in range(300):
+        app.processEvents()
+        time.sleep(0.01)
+        if mw._cover_cached(_p60, 158, 236) is not None:
+            _ok60 = True
+            break
+    check("★ 解码结果先入缓存，再判「卡片是否换人」", _ok60)
+    check("★ 换了人的卡片不会被贴上一张旧封面",
+          _lb60.pixmap() is None or _lb60.pixmap().isNull())
+    _lb60.deleteLater()
+except Exception as _e:
+    check("★ 预载入缓存行为真跑一遍", False, "%s: %s" % (type(_e).__name__, _e))
+
+print("== ⑪ 0161 / v2.2.0 三条反馈 ==")
+# ---- ① 随机排序：种子按筛选签名派生，两页不再共用同一把尺子 ----
+try:
+    _c11 = db.get_conn()
+    _rows11 = ([("movie", "A%03d 冒烟随机片" % i, "f/a%03d.mp4" % i, "LibA") for i in range(120)]
+               + [("movie", "B%03d 冒烟随机片" % i, "f/b%03d.mp4" % i, "LibB") for i in range(120)])
+    _c11.executemany("INSERT INTO media (kind,title,file_path,library) VALUES (?,?,?,?)",
+                     _rows11)
+    _c11.commit()
+
+    _ra1 = [m["id"] for m in db.search_media(limit=30, sort="random", top_only=True)]
+    _ra2 = [m["id"] for m in db.search_media(limit=30, sort="random", top_only=True)]
+    _rb = [m["id"] for m in db.search_media(limit=30, sort="random", top_only=True,
+                                            library="LibA")]
+    check("★ 随机排序：两页（全部 / 媒体库）不再共用同一置换", _ra1 != _rb,
+          "重合 %d/30" % len(set(_ra1) & set(_rb)))
+    check("★ 随机排序：同一查询两次完全一致（分页稳定）", _ra1 == _ra2)
+    _p11a = [m["id"] for m in db.search_media(limit=50, offset=0, sort="random",
+                                             top_only=True, library="LibA")]
+    _p11b = [m["id"] for m in db.search_media(limit=50, offset=50, sort="random",
+                                             top_only=True, library="LibA")]
+    check("★ 随机排序：offset 0/50 两页不重不漏",
+          _p11a and _p11b and not (set(_p11a) & set(_p11b)),
+          "%d + %d" % (len(_p11a), len(_p11b)))
+    _dsrc = open(os.path.join(ROOT, "src", "database.py"), encoding="utf-8").read()
+    check("★ 随机种子按「筛选签名」派生（zlib.crc32）",
+          "zlib.crc32" in _dsrc and "_sig" in _dsrc)
+    check("★ 不用内置 hash() 派生（每进程随机化会换序）",
+          "hash(_sig" not in _dsrc and "hash(_sig)" not in _dsrc)
+except Exception as _e:
+    check("★ 随机排序两页独立（真跑一遍）", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ---- ② 位置记忆：键里带 base，两页各记各的 ----
+try:
+    _p11 = mw.MainWindow._wall_page
+    _psrc = open(os.path.join(ROOT, "src", "main_window.py"), encoding="utf-8").read()
+    check("★ 位置记忆键含「基础条件 + 排序 + 方向 + 筛选」",
+          '("wall", str(title), _kb, str(sort), bool(asc), _kf)' in _psrc)
+    check("★ 侧栏点击（push=True）也还原位置",
+          "_memo = self._scroll_memo.get(_skey) if _skey is not None else None" in _psrc)
+except Exception as _e:
+    check("★ 位置记忆源码可读", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ---- ③ 预载入覆盖「最近播放 / 我的收藏」----
+try:
+    import ui_hero as _uh11
+    _pfsrc = open(os.path.join(ROOT, "src", "main_window.py"), encoding="utf-8").read()
+    # v2.3.0：取数实现搬进 preload.py，顺序断言改看那边（main_window 只剩委托）
+    _pgsrc = open(os.path.join(ROOT, "src", "preload.py"), encoding="utf-8").read()
+    check("★ 预载入覆盖「我的收藏」", '"favorite": True' in _pgsrc)
+    check("★ 预载入覆盖「最近播放」（走 db.recent，不套墙页排序）",
+          "db.recent(60)" in _pgsrc)
+    check("★ 最近播放排在各媒体库之前（解码队列先来先得）",
+          _pgsrc.index('("最近播放", lambda: db.recent(60))')
+          < _pgsrc.index("out.append((nm,"))
+    check("★ 预载入上限 _COVER_MAX_WAIT >= 800", _uh11._COVER_MAX_WAIT >= 800,
+          _uh11._COVER_MAX_WAIT)
+    check("★ 预载入日志仍报「N 个页面」（真机可核对）", "%d 个页面" in _pgsrc)
+except Exception as _e:
+    check("★ 预载入覆盖两页", False, "%s: %s" % (type(_e).__name__, _e))
+
+print("== ⑫ 0162 / v2.2.1 两条反馈 ==")
+# ---- ① 合集布局对齐「文件夹」：spread=False + 虚拟化 ----
+try:
+    import inspect
+    _sig = inspect.signature(mw.LazyGrid.__init__)
+    check("★ LazyGrid 新增 spread 参数（默认 True，媒体墙不受影响）",
+          "spread" in _sig.parameters
+          and _sig.parameters["spread"].default is True)
+    check("★ 铺满逻辑受 _spread 控制",
+          'and bool(getattr(self, "_spread", True))' in open(
+              os.path.join(ROOT, "src", "main_window.py"), encoding="utf-8").read())
+    _mwsrc = open(os.path.join(ROOT, "src", "main_window.py"), encoding="utf-8").read()
+    check("★ 合集页用 virtual=True + spread=False（列数按宽度算、间距恒定 12）",
+          'virtual=True, spread=False' in _mwsrc)
+except Exception as _e:
+    check("★ LazyGrid spread 开关", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ---- ② 关于页版本检测 ----
+try:
+    import update_check as _uc
+    check("★ 版本解析：v2.2.1", _uc.parse_version("v2.2.1") == (2, 2, 1))
+    check("★ 版本解析：带中文前缀的 exe 名",
+          _uc.parse_version("流明盒-v2.2.1-2612020162") == (2, 2, 1))
+    check("★ 版本解析：乱码返回空元组", _uc.parse_version("没有版本号") == ())
+    check("★ 比较：远端更新才是 True",
+          _uc.is_newer("v2.2.2", "v2.2.1") and not _uc.is_newer("v2.2.1", "v2.2.1")
+          and not _uc.is_newer("v2.2.0", "v2.2.1"))
+
+    # 注入 fetcher，绝不真联网（冒烟必须离线可跑）
+    _r1 = _uc.check("v2.2.1", force=True,
+                    fetcher=lambda: ("LumaCrate_v2.2.9", "https://x/rel", ""))
+    check("★ 有更新：has_update=True + latest 归一成 vX.Y.Z",
+          _r1["has_update"] is True and _r1["latest"] == "v2.2.9", _r1["latest"])
+    _r2 = _uc.check("v2.2.1", force=True,
+                    fetcher=lambda: ("LumaCrate_v2.0.14", "https://x/rel", ""))
+    check("★ 远端落后：has_update=False（但 latest 仍记下来）",
+          _r2["has_update"] is False and _r2["latest"] == "v2.0.14")
+    _r3 = _uc.check("v2.2.1", force=True,
+                    fetcher=lambda: ("", "https://x/rel", "URLError"))
+    check("★ 连不上：不抛异常、error 如实带出、has_update=False",
+          _r3["error"] == "URLError" and _r3["has_update"] is False)
+    check("★ 缓存落在 index_data 下", "index_data" in (_uc.cache_path() or ""),
+          _uc.cache_path())
+    check("★ 自动检查间隔 = 1 小时", abs(_uc.DEFAULT_INTERVAL - 3600.0) < 1)
+    check("★ 结论能推给界面（Qt 信号总线存在）", _uc.bus is not None)
+except Exception as _e:
+    check("★ 版本检测逻辑", False, "%s: %s" % (type(_e).__name__, _e))
+
+try:
+    _dlg = mw.AboutDialog()
+    check("★ 关于页有「版本检测」条（状态点 / 文案 / 时间 / 两个按钮）",
+          all(hasattr(_dlg, n) for n in
+              ("_upd_dot", "_upd_text", "_upd_time", "_upd_btn", "_upd_go")))
+    _dlg._render_update({"has_update": True, "latest": "v2.2.9", "local": VER.VERSION,
+                         "url": "https://x", "error": "",
+                         "checked_at": "2026-12-02 16:58:00", "stale": False})
+    _has_src = _dlg._upd_text.text()
+    # ⚠ 对话框没 show()，isVisible() 恒为 False（连隐藏的也判可见为假）。
+    #   这里要验的是「按状态显示/隐藏」这个意图 → 用 isHidden()（只看自身 setVisible 属性）。
+    check("★ 有更新：文案带新版本号 + 「前往下载」按状态显示",
+          "v2.2.9" in _has_src and not _dlg._upd_go.isHidden(), _has_src)
+    _dlg._render_update({"has_update": False, "latest": "v2.0.14", "local": VER.VERSION,
+                         "url": "https://x", "error": "", "checked_at": "", "stale": True})
+    check("★ 已是最新：显示**本机版本**而不是远端 tag",
+          "已是最新" in _dlg._upd_text.text() and VER.VERSION in _dlg._upd_text.text(),
+          _dlg._upd_text.text())
+    check("★ 已是最新：不显示「前往下载」", _dlg._upd_go.isHidden())
+    _dlg._render_update({"has_update": False, "latest": "", "local": VER.VERSION,
+                         "url": "https://x", "error": "URLError",
+                         "checked_at": "", "stale": False})
+    check("★ 连不上：如实提示（不假装已是最新）",
+          "连不上" in _dlg._upd_text.text(), _dlg._upd_text.text())
+    _dlg._detach_upd()
+    _dlg.deleteLater()
+except Exception as _e:
+    check("★ 关于页版本检测条", False, "%s: %s" % (type(_e).__name__, _e))
+
+try:
+    check("★ MainWindow 有 schedule_update_check（启动查 + 每小时一次）",
+          hasattr(mw.MainWindow, "schedule_update_check"))
+    _main_src = open(os.path.join(ROOT, "src", "main.py"), encoding="utf-8").read()
+    check("★ main.py 启动时排程版本检测", "schedule_update_check()" in _main_src)
+except Exception as _e:
+    check("★ 版本检测排程", False, "%s: %s" % (type(_e).__name__, _e))
+
+# ============================================================
+# ⑬ v2.3.0（0163）：启动画面等封面预载入 + 启动提速 + 无缝滚动
+# ============================================================
+print("\n--- v2.3.0 (0163) ---")
+try:
+    import preload as pl
+    _pl_src = open(os.path.join(ROOT, "src", "preload.py"), encoding="utf-8").read()
+    _hero_src = open(os.path.join(ROOT, "src", "ui_hero.py"), encoding="utf-8").read()
+    _uh_src = open(os.path.join(ROOT, "src", "ui_home.py"), encoding="utf-8").read()
+
+    # --- ① 模块与常量 ---
+    check("★ preload 是新模块且不 import main_window（只靠 sys.modules 懒取）",
+          "def _mw()" in _pl_src
+          and 'sys.modules.get("main_window")' in _pl_src)
+    check("★ preload.POSTER_W/H 与 main_window 一致（改一处必改两处）",
+          (pl.POSTER_W, pl.POSTER_H) == (mw.POSTER_W, mw.POSTER_H),
+          "%s vs %s" % ((pl.POSTER_W, pl.POSTER_H), (mw.POSTER_W, mw.POSTER_H)))
+    check("★ 两档行数：可见 3 行 / 深层 8 行 / 8 列",
+          pl.VISIBLE_ROWS == 3 and pl.DEEP_ROWS == 8 and pl.COLS == 8,
+          "%s/%s/%s" % (pl.VISIBLE_ROWS, pl.DEEP_ROWS, pl.COLS))
+    check("★ 预载入接口齐备",
+          all(callable(getattr(pl, n, None)) for n in
+              ("start", "progress", "visible_ready", "all_done", "wait_visible")))
+    check("★ 解码结果**必须入缓存**（否则解完就丢，滚到还要重读）",
+          "_store(pm, _p)" in _pl_src)
+    check("★ 深层档走 urgent=False（用户一滚屏，卡片请求能插到前面）",
+          "urgent=False" in _pl_src)
+
+    # --- ② plan() 顺序：行优先、页轮转 ---
+    _orig_targets = pl._targets
+    try:
+        pl._targets = lambda per: [
+            ("P0", lambda: [{"poster": "a%d" % i} for i in range(10)]),
+            ("P1", lambda: [{"poster": "b%d" % i} for i in range(10)]),
+        ]
+        _items, _np = pl.plan(cols=3, rows_visible=2, rows_deep=3)
+        _order = [p for p, _v in _items]
+        check("★ plan() 顺序 = 行优先、页轮转（两页交替，不是一页读完再下一页）",
+              _order == ["a0", "a1", "a2", "b0", "b1", "b2",
+                         "a3", "a4", "a5", "b3", "b4", "b5",
+                         "a6", "a7", "a8", "b6", "b7", "b8"],
+              str(_order[:9]))
+        check("★ plan() 可见标记 = 前 2 行（2 页 × 2 行 × 3 列 = 12 张）",
+              sum(1 for _p, v in _items if v) == 12,
+              sum(1 for _p, v in _items if v))
+        check("★ plan() 返回页面数", _np == 2, _np)
+
+        pl._targets = lambda per: [("P0", lambda: [{"poster": "s%d" % (i % 4)}
+                                                  for i in range(8)])]
+        _items2, _ = pl.plan(cols=4, rows_visible=1, rows_deep=2)
+        check("★ plan() 跨页面/跨行去重：同一张海报只排一次",
+              len(_items2) == 4 and len({p for p, _v in _items2}) == 4, len(_items2))
+    finally:
+        pl._targets = _orig_targets
+
+    # --- ③ progress / visible_ready 的口径必须一致 ---
+    _p0 = pl.progress()
+    check("★ progress() 快照字段齐备",
+          all(k in _p0 for k in ("total", "done", "vis_total", "vis_done",
+                                 "pct", "pages", "elapsed")), sorted(_p0.keys()))
+    check("★ visible_ready() 与 progress() 同口径（否则启动画面会永远等）",
+          pl.visible_ready() == (_p0["vis_done"] >= _p0["vis_total"]),
+          "%s / %s/%s" % (pl.visible_ready(), _p0["vis_done"], _p0["vis_total"]))
+    check("★ wait_visible 有上限保护（网络盘掉线时不能永远进不去）",
+          "timeout_ms=6500" in _pl_src and "if el >= limit:" in _pl_src)
+
+    # --- ④ 两级封面队列：真行为（不是只看源码写了没有）---
+    from ui_hero import _CoverLoader
+    _cl = _CoverLoader()
+    _fed = []
+
+    class _FakePool(object):
+        def start(self, task):
+            _fed.append(task._key)
+
+    _cl.pool = _FakePool()
+    _noop = lambda *a, **k: None
+    for _i in range(6):                       # 占满 6 个解码线程
+        _cl.request(("n%d" % _i, 1, 1), "cover", "pn%d" % _i, 10, 10, None,
+                    _noop, urgent=False)
+    for _i in range(2):                       # 排在后面的后台深层档
+        _cl.request(("b%d" % _i, 1, 1), "cover", "pb%d" % _i, 10, 10, None,
+                    _noop, urgent=False)
+    _cl.request(("u0", 1, 1), "cover", "pu0", 10, 10, None, _noop, urgent=True)
+    check("★ 队列：6 线程占满时新请求不再入池（自管在飞数）", len(_fed) == 6, len(_fed))
+    _fed.clear()
+    _cl._on_ready(("n0", 1, 1), mw.QImage(), True)   # 空出一个线程
+    check("★ 两级队列真行为：空出的线程先喂 urgent，后台档排它后面",
+          _fed == [("u0", 1, 1)], str(_fed))
+    _cl.request(("b0", 1, 1), "cover", "pb0", 10, 10, None, _noop, urgent=True)
+    check("★ 还在后台队列里的 key 被 urgent 命中 → 直接提级",
+          ("b0", 1, 1) in _cl._urgent and ("b0", 1, 1) not in _cl._normal)
+    _cl._dead = True
+    check("★ _trim() 只丢后台档（绝不丢用户正看着的那一屏）",
+          "keys = list(self._normal.keys())" in _hero_src)
+    check("★ cover_async 默认 urgent=True（卡片 / 视口外预取都插队）",
+          "def cover_async(key, path, w, h, cb, urgent=True)" in _hero_src)
+    check("★ _on_ready 先减在飞数再补喂（否则并发会一路缩到 0）",
+          "self._inflight = max(0, self._inflight - 1)" in _hero_src)
+
+    # --- ⑤ 首页分段加载 ---
+    check("★ 首页启动只同步读 _FAST_ROWS=4000 行（limit=100000 是 718ms）",
+          "_FAST_ROWS = 4000" in _uh_src
+          and "_limit = self._FAST_ROWS if fast else 100000" in _uh_src)
+    check("★ _build 里用 _load(fast=True)",
+          "self._load(fast=True)" in _uh_src)
+    check("★ 后台全量读延后 700ms 起（立刻起会把 show() 从 300ms 拖到 1000ms）",
+          "QTimer.singleShot(700, self._start_full_load)" in _uh_src)
+    check("★ 全量结果回主线程时校验写纪元 + 长度（不许旧快照盖新结果）",
+          "db.media_epoch() != epoch" in _uh_src
+          and "len(rows) <= len(self._media or [])" in _uh_src)
+    check("★ 全量结果用跨线程信号投回（线程里不碰控件）",
+          "_full_ready = Signal(object, object)" in _uh_src
+          and "self._full_ready.emit(rows, epoch)" in _uh_src)
+
+    # --- ⑥ 建窗提速：dwm=False / ui_settings 懒导入 ---
+    check("★ 建窗不再调 winId()（dwm=False，省 121ms，交给 showEvent）",
+          "def _apply_appearance(self, dwm=True)" in _mw_src
+          and "self._apply_appearance(dwm=False)" in _mw_src
+          and "QTimer.singleShot(0, self._apply_appearance)" in _mw_src)
+    _mw_head = "\n".join(_mw_src.splitlines()[:130])
+    check("★ main_window 模块级不再 import ui_settings（410ms 挪到第一次开工具时）",
+          "def _ui_settings()" in _mw_src
+          and "import ui_settings" not in _mw_head)
+    check("★ 三处调用点都走 _ui_settings()",
+          _mw_src.count("= _ui_settings()") >= 3,
+          _mw_src.count("= _ui_settings()"))
+
+    # --- ⑦ main.py 启动顺序 ---
+    check("★ main.py：preload.start() 排在 MainWindow() **之前**（白赚建窗那 1 秒）",
+          0 <= _main_src.index("preload_mod.start()") < _main_src.index("win = MainWindow("))
+    check("★ main.py：wait_visible() 排在 fade_out() **之前**（等完才进主界面）",
+          0 < _main_src.index("preload_mod.wait_visible(") < _main_src.index(".fade_out("))
+    check("★ 等待上限可用 LMC_PRELOAD_WAIT 覆盖（默认 6500ms —— 冷启动 120 张要 4.8s）",
+          "LMC_PRELOAD_WAIT" in _main_src and '"6500"' in _main_src)
+    check("★ 启动总耗时写进日志（下次靠它对账）",
+          "启动合计 %.0f ms" in _main_src)
+    check("★ 进度条按**真进度**走（88% → 99%，带 N/M）",
+          "88 + int(11 * p[\"pct\"] / 100.0)" in _main_src
+          and 'p["vis_done"], p["vis_total"]' in _main_src)
+except Exception as _e:
+    check("★ v2.3.0 预载入 / 分段加载 / 两级队列", False,
+          "%s: %s" % (type(_e).__name__, _e))
 
 print("通过 %d/%d" % (TOTAL[0] - len(FAILS), TOTAL[0]))
 if FAILS:

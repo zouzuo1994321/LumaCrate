@@ -9,6 +9,7 @@ v1.40.1（反馈 3）：本文件同时是「内置浏览器取 cookie」子进�
 import os
 import sys
 import subprocess
+import time
 
 
 def _app_resource(name):
@@ -93,6 +94,7 @@ def main():
     import applog
     import splash as splash_mod
     from main_window import MainWindow, load_style
+    import preload as preload_mod
 
     applog.setup()                   # v1.13.0：先把「全部运行记录」的日志系统挂上
     applog.install_excepthook()      # 未捕获异常也写进日志（打包后没有控制台）
@@ -178,16 +180,101 @@ def main():
 
     load_style(app)
     if sp is not None:
-        sp.setProgress(62, _i18n_tip("正在载入界面样式…"))
+        sp.setProgress(52, _i18n_tip("正在载入界面样式…"))
+
+    # ★ v2.2.2（0163 路线 1）：**封面预载入先排，再建窗**。
+    #   为什么要提前：`MainWindow()` 要 1.5~2.2 秒（建侧栏 + 首页全量取数 + 样式首刷），
+    #   这段时间主线程根本不碰封面 —— 正好让后台 6 个解码线程先干两秒活。
+    #   实测网络盘冷读 22~29 张/秒（加线程没用，链路带宽封顶），能白赚 2 秒就是 50 张图。
+    _t_boot = time.monotonic()
+    try:
+        preload_mod.start()
+    except Exception as e:
+        applog.log("封面预载入排程失败（忽略）：%s" % e)
+    if sp is not None:
+        sp.setProgress(58, _i18n_tip("正在预载入封面…"))
 
     win = MainWindow(logo_path=logo)
     if sp is not None:
-        sp.setProgress(86, _i18n_tip("正在统计媒体库…"))
+        sp.setProgress(84, _i18n_tip("正在统计媒体库…"))
     win.show()
+    # ★ v2.1.8（反馈 6）：首屏预渲染 —— 必须排在 `fade_out()` **之前**。
+    #   `win.show()` 只是把窗口映射上去，卡片的首批渲染是排到事件循环里的
+    #   （`LazyGrid` 的 `QTimer.singleShot(0, self._render)`）。这里在启动画面还完全
+    #   不透明的时候同步跑一轮，把「SQL + 建卡 + 首帧绘制」这段耗时藏在 logo 底下，
+    #   淡出开始时首屏已经是画好的，用户就不会看到「先空白、再刷出来」。
+    if sp is not None:
+        try:
+            sp.setProgress(88, _i18n_tip("正在预渲染首屏…"))
+            win.prewarm_first_screen()
+        except Exception as e:
+            applog.log("预渲染首屏失败（忽略）：%s" % e)
+
+    # ★ v2.2.2（0163 路线 1）：**等「可见档」封面解完再放行**。
+    #   用户原话：「拉长启动的动画，等页面预加载完毕后再进入主界面」。
+    #   只等「每页 3 行」这一档（6 页 ≈ 144 张）：冷启动约 5 秒、热启动 0.4 秒；
+    #   深层（第 4~8 行）在放行后继续补，不拖启动。
+    #   上限由 `LMC_PRELOAD_WAIT` 控制（毫秒，默认 6500）—— 绝不能无限等：
+    #   网络盘掉线时 `cover_async` 每张都要等满超时，等下去就是永远进不去。
+    if sp is not None:
+        try:
+            _cap_ms = int(float(os.environ.get("LMC_PRELOAD_WAIT", "6500")))
+
+            def _tick(p, _sp=sp):
+                _sp.setProgress(
+                    88 + int(11 * p["pct"] / 100.0),
+                    "%s %d/%d" % (_i18n_tip("正在预载入封面…"),
+                                  p["vis_done"], p["vis_total"]))
+
+            _ok, _el = preload_mod.wait_visible(_cap_ms, on_tick=_tick)
+            _p = preload_mod.progress()
+            applog.log("[预载入] 可见区 %d/%d 张（%s），等待 %.0f ms；"
+                       "整档 %d/%d 张继续后台补"
+                       % (_p["vis_done"], _p["vis_total"],
+                          "完成" if _ok else "超时放行", _el * 1000.0,
+                          _p["done"], _p["total"]))
+        except Exception as e:
+            applog.log("等待封面预载入失败（忽略）：%s" % e)
     if sp is not None:
         sp.setProgress(100, _i18n_tip("准备就绪"))
         sp.fade_out(win, 420)
-        applog.log("启动画面结束，主窗口显示")
+        applog.log("启动画面结束，主窗口显示（启动合计 %.0f ms）"
+                   % ((time.monotonic() - _t_boot) * 1000.0))
+    # ★ v2.1.9（反馈 2）：封面预载入 —— 启动时已经在 `preload.start()` 排过，
+    #   这里只在「当前页不是首页 / 用户已切过页」时补一次（幂等，已缓存的不重解）。
+    try:
+        win.schedule_prefetch_covers()
+    except Exception as e:
+        applog.log("封面预载入排程失败（忽略）：%s" % e)
+
+    # ★ v2.2.2（0163 路线 2）：`ui_settings` 的 410ms 导入从启动路径上挪走。
+    #   主窗只在「工具」/「新建媒体库」时用它，此前一直是启动时白等 410ms
+    #   （实测它是整个 import 链里最贵的一个：带 scraper / browser_session / duplicates）。
+    #   这里在界面已经露出来之后、用后台线程把它预热 —— 用户第一次点「工具」时是热的。
+    try:
+        from PySide6.QtCore import QTimer as _QT
+
+        def _warm_settings():
+            import threading
+
+            def _do():
+                try:
+                    __import__("ui_settings")
+                except Exception:
+                    pass
+
+            threading.Thread(target=_do, name="lmc-warm-settings", daemon=True).start()
+
+        _QT.singleShot(2200, _warm_settings)
+    except Exception:
+        pass
+
+    # ★ v2.2.1（反馈 2）：版本检测 —— 启动查一次，之后每小时一次（全在后台线程）。
+    #   放在 `app.exec()` 之前：定时器要挂在事件循环上；主线程不做任何网络 I/O。
+    try:
+        win.schedule_update_check()
+    except Exception as e:
+        applog.log("版本检测排程失败（忽略）：%s" % e)
 
     rc = app.exec()
     applog.log(f"退出 rc={rc}")

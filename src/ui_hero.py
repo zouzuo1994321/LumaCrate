@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """Emby 风格详情页：全宽 fanart 横幅 + 元数据 + 操作按钮 + 圆形演员行 + 文件信息。"""
 import os
+from collections import OrderedDict      # v2.3.0：封面加载的两级优先队列
 
 from PySide6.QtCore import (Qt, QRectF, QRect, QPoint, QPointF, QSize, QTimer, QEvent,
-                            QObject)
+                            QObject, Signal, QThreadPool, QRunnable, QBuffer, QByteArray)
 from PySide6.QtGui import (QPixmap, QPainter, QColor, QPen, QLinearGradient, QFont,
-                           QTextLayout, QFontMetrics, QPainterPath, QAction, QCursor)
+                           QTextLayout, QFontMetrics, QPainterPath, QAction, QCursor,
+                           QImage, QImageReader)
 from PySide6.QtWidgets import (
     QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QScrollArea,
     QFrame, QMenu, QMessageBox, QApplication, QDialog, QDoubleSpinBox,
@@ -36,17 +38,113 @@ import uiwin                    # v2.0.12：右键菜单圆角外要真透明（
 
 
 # ---------- 图像辅助 ----------
+def _decode_from_bytes(data, w, h):
+    """从内存字节解码到目标尺寸（**纯 CPU，不碰磁盘**）。"""
+    if not data:
+        return QImage()
+    ba = QByteArray(data)
+    buf = QBuffer(ba)
+    if not buf.open(QBuffer.ReadOnly):
+        return QImage()
+    try:
+        r = QImageReader(buf)
+        sz = r.size()
+        if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+            s = max(w / float(sz.width()), h / float(sz.height()))
+            r.setScaledSize(QSize(max(1, int(round(sz.width() * s))),
+                                  max(1, int(round(sz.height() * s)))))
+        return r.read()
+    except Exception:
+        return QImage()
+    finally:
+        buf.close()
+
+
+def decode_cover(path, w, h):
+    """把 `path` 按 cover 语义解码成 **w×h 的 QImage**：能省一次「整图解码」。
+
+    v2.1.2（反馈 30-2）：这是「滚动过快页面来回跳」的**主因之一**。
+    老写法 `QPixmap(path)` 会把整张海报**按原尺寸**解到内存（本库多为 4K 竖图，
+    单张 ≈ 4000×6000×4B ≈ 90MB 的临时位图），再用 `SmoothTransformation` 缩到
+    158×236。用户在 5 万片库里快速滚动时，每换一屏要这么做几十次 —— 实测（60 张
+    真实海报，库在 `X:\\` 网络盘上）单张中位 10.5ms、最大 45ms，一屏 48 张卡
+    **≈ 740ms 全程卡死**，录屏里能直接量到 0.73s 的零更新区间。
+
+    改用 `QImageReader.setScaledSize()` 让解码器直接按目标尺寸出图（JPEG 走
+    DCT 缩放），同一批样本中位 1.5ms、最大 4ms（**8.4×**），与老结果的像素差
+    仅 2.2/255（肉眼不可分辨）。
+
+    v2.1.3（**本轮最关键的一条**）：**先自己把文件读成 bytes，再从内存解码。**
+    网络盘上 `QImageReader(path)` 冷读中位 **37ms**（一次 open + 多次 seek 往返），
+    拆开量是「Python `open().read()` 5.1ms + 内存解码 1.2ms」= **6ms，快 6 倍**；
+    更重要的是 CPython 在 `read()` 的 syscall 期间**释放 GIL**，而 PySide 在
+    `QImageReader.read()` 里**全程不释放** —— 实测 6 个后台线程读网络盘时，
+    主线程建一个控件的耗时从 0.03ms 涨到 **80.89ms（2700 倍）**。
+    也就是说「把解码丢到后台线程」这个方向，只有配合「Python 自己读字节」才成立：
+    换过之后同样 6 线程并发，主线程只慢 1.36 倍（0.04ms）。
+
+    `autoTransform` 保持默认 False —— 必须与老行为一致，否则带 EXIF 方向的图会
+    突然转向。取不到尺寸（少见的插件）时退回整图解码，结果不变。
+    """
+    if not path or w <= 0 or h <= 0:
+        return QImage()
+    # ---- v2.1.5（P1-1）：先查落盘缩略图缓存 ----
+    # 命中就只剩「读一个 8~20KB 本地小文件 + 解 JPEG」，实测 0.3ms 量级；
+    # 未命中照旧解码，解完顺手落一份（不阻塞：写的是本地盘，且失败一律忽略）。
+    try:
+        import thumbs
+        _hit = thumbs.lookup(path, w, h)
+        if _hit is not None and not _hit.isNull():
+            return _hit
+    except Exception:
+        _hit = None
+    try:
+        with open(path, "rb") as _f:
+            data = _f.read()          # ← 网络 I/O，期间释放 GIL（关键）
+    except Exception:
+        data = None
+    img = _decode_from_bytes(data, w, h) if data else QImage()
+    if img.isNull():
+        # 兜底：极少数格式（或内存解码失败）仍走原路；慢，但不会渲染成空。
+        try:
+            _r = QImageReader(path)
+            _sz = _r.size()
+            if _sz.isValid() and _sz.width() > 0 and _sz.height() > 0:
+                _s = max(w / float(_sz.width()), h / float(_sz.height()))
+                _r.setScaledSize(QSize(max(1, int(round(_sz.width() * _s))),
+                                       max(1, int(round(_sz.height() * _s)))))
+            img = _r.read()
+        except Exception:
+            img = QImage()
+    if img.isNull():
+        return QImage()
+    if img.width() != w or img.height() != h:
+        img = img.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+    x = max(0, (img.width() - w) // 2)
+    y = max(0, (img.height() - h) // 2)
+    out = img.copy(x, y, w, h)
+    # 落盘缓存（v2.1.5）。这里必须用 **裁好之后** 的图，缓存里存的就是「卡片最终画面」，
+    # 命中时不再需要任何缩放/裁剪 —— 这也是它能做到 0.3ms 的原因。
+    try:
+        if _hit is None:
+            import thumbs
+            thumbs.store(path, w, h, out)
+    except Exception:
+        pass
+    return out
+
+
 def cover_pixmap(path, w, h):
-    """按 cover 方式缩放并居中裁剪到 w×h。"""
-    if not path or not os.path.exists(path):
+    """按 cover 方式缩放并居中裁剪到 w×h。
+
+    v2.1.2：**不再先 `os.path.exists()`**。海报库常挂在网络盘上，一次 stat 实测
+    0.5~1.3ms（`getsize` 3ms），而 `QImageReader` 自己就会在文件不存在时返回空图 ——
+    多这一次探测等于每张卡白等半毫秒，滚动时整屏加起来是实打实的几十毫秒。
+    """
+    if not path or w <= 0 or h <= 0:
         return QPixmap()
-    src = QPixmap(path)
-    if src.isNull() or w <= 0 or h <= 0:
-        return QPixmap()
-    scaled = src.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-    x = max(0, (scaled.width() - w) // 2)
-    y = max(0, (scaled.height() - h) // 2)
-    return scaled.copy(x, y, w, h)
+    img = decode_cover(path, w, h)
+    return QPixmap.fromImage(img) if not img.isNull() else QPixmap()
 
 
 def _part_thumb_path(p):
@@ -197,16 +295,29 @@ def _paint_glow(p, cx, cy, r, color, w):
     p.restore()
 
 
-def circle_pixmap(path, size, bg="#27272a", glow=None, glow_w=0):
-    """圆形头像；无图时返回占位圆。
+#: v2.1.3：「无头像」占位圆只画一次。演员库首屏 36 张卡各画一遍纯属白花。
+_EMPTY_AVATAR_CACHE = {}
 
-    v2.0.1（反馈 4）：`glow` 给一个颜色时，在圆外画一圈柔光 —— 画布因此变成
-    `size + 2×glow_w`，调用方要用 `pixmap.size()` 而不是原来的 size 来定控件尺寸。
+
+def circle_image(path, size, bg="#27272a", glow=None, glow_w=0):
+    """圆形头像的 **QImage** 版本（v2.1.3）。
+
+    为什么不能直接画到 QPixmap：**QPixmap 只能在 GUI 线程使用**，而头像解码已经
+    挪到后台线程池（见文件末尾的 `_CoverLoader`）。画在 QImage 上不挑线程，
+    回到主线程再 `QPixmap.fromImage()` 贴给控件即可。
     """
     g = int(glow_w) if glow else 0
     W = size + g * 2
-    src = QPixmap(path) if (path and os.path.exists(path)) else QPixmap()
-    out = QPixmap(W, W)
+    _ekey = (int(W), str(bg)) if (not path and g == 0) else None
+    if _ekey is not None:
+        _hit = _EMPTY_AVATAR_CACHE.get(_ekey)
+        if _hit is not None:
+            return _hit
+    # v2.1.2（反馈 30-2）：头像原图也常有 1000px+，整图解码再缩到 64~120px 纯属浪费；
+    # 按目标尺寸解码后演员库滚动同样受益。也不 `os.path.exists()`（网络盘一次 stat
+    # 就是 0.5ms+，`decode_cover` 自己会兜）。
+    src = decode_cover(path, size, size) if path else QImage()
+    out = QImage(W, W, QImage.Format_ARGB32_Premultiplied)
     out.fill(Qt.transparent)
     p = QPainter(out)
     p.setRenderHint(QPainter.Antialiasing, True)
@@ -217,15 +328,29 @@ def circle_pixmap(path, size, bg="#27272a", glow=None, glow_w=0):
     clip.addEllipse(QRectF(g, g, size, size))
     p.setClipPath(clip)
     if not src.isNull():
-        s = src.scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-        p.drawPixmap(g + (size - s.width()) // 2, g + (size - s.height()) // 2, s)
+        # decode_cover 已按 size×size 裁好，直接贴，不再二次平滑缩放
+        p.drawImage(g, g, src)
     else:
         p.fillRect(g, g, size, size, QColor(bg))
         p.setPen(QColor("#a1a1aa"))
         f = QFont(); f.setPointSize(int(size / 3)); p.setFont(f)
         p.drawText(QRectF(g, g, size, size), Qt.AlignCenter, "人")
     p.end()
+    if _ekey is not None:
+        _EMPTY_AVATAR_CACHE[_ekey] = out
     return out
+
+
+def circle_pixmap(path, size, bg="#27272a", glow=None, glow_w=0):
+    """圆形头像；无图时返回占位圆。
+
+    v2.0.1（反馈 4）：`glow` 给一个颜色时，在圆外画一圈柔光 —— 画布因此变成
+    `size + 2×glow_w`，调用方要用 `pixmap.size()` 而不是原来的 size 来定控件尺寸。
+
+    v2.1.3：画法整体搬到 `circle_image()`（同一套像素，只是换成 QImage），
+    这样后台线程也能出图，这里只做一次 `fromImage`。
+    """
+    return QPixmap.fromImage(circle_image(path, size, bg, glow, glow_w))
 
 
 # ---------- 小控件辅助 ----------
@@ -250,8 +375,18 @@ def compact_button(text, width, height=26, tooltip="", ghost=True):
     return b
 
 
+#: v2.1.3：占位图**必须缓存**。现在每张卡都先贴占位图再等真图，
+#: 45 张卡各画一次渐变+描边+文字是白花的几十毫秒（实测单张 0.3~0.6ms）。
+#: 键里带首字，所以是「同款卡片共用一张」，不会串味。
+_PLACEHOLDER_CACHE = {}
+
+
 def placeholder_pixmap(w, h, text="影", bg="#27272a"):
     """无图时生成占位图：渐变底 + 首字，避免详情/卡片出现空白。"""
+    key = (int(w), int(h), str(text), str(bg))
+    hit = _PLACEHOLDER_CACHE.get(key)
+    if hit is not None:
+        return hit
     pm = QPixmap(w, h)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing, True)
@@ -269,7 +404,226 @@ def placeholder_pixmap(w, h, text="影", bg="#27272a"):
     ch = (text or "影").strip()[:1].upper() or "影"
     p.drawText(QRectF(0, 0, w, h), Qt.AlignCenter, ch)
     p.end()
+    if len(_PLACEHOLDER_CACHE) > 400:
+        _PLACEHOLDER_CACHE.clear()
+    _PLACEHOLDER_CACHE[key] = pm
     return pm
+
+
+# ---------- 异步封面加载（v2.1.3） ----------
+# 为什么必须有：海报/头像都在网络盘上，**冷读一张 37ms（p90 64ms、最坏 81ms）**，
+# 而命中系统文件缓存后只要 1.5ms（本机实测 24 张：冷 968ms / 热 38ms）。
+# 也就是说「一屏 45 张卡」在第一次看到时，主线程要同步等 **1.7~3.7 秒** ——
+# 这正是用户反馈的两件事的同一个根因：
+#   · 「所有界面首次打开明显变慢」= 首屏建卡全在同步读盘；
+#   · 「快滚来回跳」= 每换一次窗口就把整窗卡片删掉重建，每张卡 60~120ms，
+#     一次渲染 700~1200ms，滚轮量在这期间继续累积，恢复后画面猛跳一大段。
+# 做法：卡片先建骨架（占位图 0.3ms），图交给后台线程池去读；主线程只在回调里
+# `QPixmap.fromImage` 贴上去。QPixmap 只能在 GUI 线程用，所以后台一律出 QImage。
+_COVER_THREADS = 6          # 网络盘是 I/O 等待型；再多并行会让 SMB 排队反而更慢
+_COVER_MAX_WAIT = 800       # 队列上限（见 `_trim`）
+# v2.1.9（反馈 2）：200 → 500。启动后的「封面预载入」一次会排进 ~190 个请求
+# （全部 + 各媒体库首屏各 48 条），叠加当前页自己的几十个就超过 200 —— 而
+# `_trim()` 丢的是**最老的一半**，正好会丢掉「用户正看着的那一页」的请求，
+# 表现就是首页/当前页的封面反而一直不出来。上限放大到 500 后两条队列都装得下。
+# v2.2.0（反馈 3）：500 → 800。预载入的页面从 4 个增到 6 个
+# （全部 / 我的收藏 / 各媒体库 / 最近播放），60 × 6 = 360 个请求，加当前页
+# 自己的一屏 + 下方预取，峰值在 500~560 之间；留一半余量，避免又踩到
+# 「_trim 丢掉当前页」那条老坑。
+
+
+class _LoadTask(QRunnable):
+    """后台解码一张图。绝不碰 QPixmap、绝不碰控件。"""
+
+    def __init__(self, loader, key, kind, path, w, h, extra):
+        super().__init__()
+        self._loader = loader
+        self._key = key
+        self._kind = kind
+        self._path = path
+        self._w = int(w)
+        self._h = int(h)
+        self._extra = extra or {}
+        self.setAutoDelete(True)
+
+    def run(self):
+        try:
+            if self._loader.is_stale(self._key):
+                self._loader.publish(self._key, QImage(), False)
+                return
+            if self._kind == "avatar":
+                img = circle_image(self._path, self._w, **self._extra)
+            else:
+                img = decode_cover(self._path, self._w, self._h)
+        except Exception:
+            img = QImage()
+        self._loader.publish(self._key, img, True)
+
+
+class _CoverLoader(QObject):
+    """进程级单例（父对象给 QApplication，见项目内存里「Qt 生命周期」那条铁律）。
+
+    线程池挂在 QApplication 下，**任何页面/侧栏重建都不会把它带走** ——
+    挂在会被 `deleteLater()` 的容器里就会重演 v1.27.0 的
+    「QThread: Destroyed while thread is still running → 进程直接 abort」。
+    """
+
+    # ⚠ 三个参数全用 `object`：key 是 `(path, w, h)` 元组，声明成 `str` 会让 PySide
+    # 尝试把 tuple 转成 QString，刷屏 "Cannot copy-convert (tuple) to C++" 且信号失效。
+    ready = Signal(object, object, bool)      # (key, QImage, ok)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.pool = QThreadPool(self)
+        self.pool.setMaxThreadCount(_COVER_THREADS)
+        #: key -> [回调]。**同一个 key 只解码一次**，多张卡共用一次结果。
+        self._waiting = {}
+        # ★ v2.3.0（0163「无缝滚动」）：**两级队列**。`_waiting` 只是登记表，
+        #   真正决定先解谁的是下面两个有序 dict：
+        #     · `_urgent` —— 用户**正看着 / 马上要看到**的（卡片 bind、视口外 5 行预取）
+        #     · `_normal` —— 后台慢慢补的（启动预载入的深层档）
+        #   为什么必须分：启动时深层档一上来就排 190 张（≈8 秒），用户一滚屏，
+        #   新卡的请求只能排在它们后面 —— 实测「跳一屏后 800ms」仍是 **0/27** 命中，
+        #   也就是用户说的「滚到哪读到哪」。分两级后滚动请求插到队首，最多等一张的时长。
+        self._urgent = OrderedDict()
+        self._normal = OrderedDict()
+        self._inflight = 0
+        self._dead = False
+        # worker 里 emit、主线程执行槽（跨线程自动走队列连接）→ 真图在主线程贴。
+        self.ready.connect(self._on_ready)
+
+    # --- 供 worker 线程调用 ---
+    def is_stale(self, key):
+        return self._dead
+
+    def publish(self, key, img, ok):
+        if self._dead:
+            return
+        try:
+            self.ready.emit(key, img, bool(ok))
+        except RuntimeError:
+            # 退出流程里 loader 的 C++ 实体可能已被析构（Qt 报
+            # `Signal source has been deleted`）。worker 是 detached 的，
+            # 这里必须自己收口，否则每次退出都刷一串 "Error calling Python
+            # override of QRunnable::run()"。
+            self._dead = True
+
+    # --- 主线程 ---
+    def request(self, key, kind, path, w, h, extra, cb, urgent=False):
+        """登记一个请求。`urgent=True` 进「马上要看到」那一级（卡片 / 视口外预取）。
+
+        v2.3.0：`urgent` 的默认值在 **公开 API**（`cover_async`）里是 True，
+        这里默认 False 只是为了不破坏老调用点的语义。
+        """
+        if self._dead or not path:
+            return
+        lst = self._waiting.get(key)
+        if lst is not None:
+            lst.append(cb)
+            if urgent and key in self._normal:
+                # 还在排队 → 直接提级（已在跑就没法插队，等它跑完即可）
+                self._normal.pop(key, None)
+                self._urgent[key] = (kind, path, w, h, extra)
+            return
+        if len(self._waiting) > _COVER_MAX_WAIT:
+            self._trim()
+        self._waiting[key] = [cb]
+        (self._urgent if urgent else self._normal)[key] = (kind, path, w, h, extra)
+        self._pump()
+
+    def _pump(self):
+        """按优先级把任务喂给线程池：并发固定，先喂 `_urgent`，再喂 `_normal`。
+
+        QThreadPool 本身**没有优先级**（`start()` 就是 FIFO 入队），所以这里自己管
+        在飞数量 `_inflight`，只在有空闲线程时才把下一个任务交出去 —— 这样「先喂谁」
+        才真的说了算。
+        """
+        while not self._dead and self._inflight < _COVER_THREADS:
+            if self._urgent:
+                key = next(iter(self._urgent))
+                kind, path, w, h, extra = self._urgent.pop(key)
+            elif self._normal:
+                key = next(iter(self._normal))
+                kind, path, w, h, extra = self._normal.pop(key)
+            else:
+                return
+            self._inflight += 1
+            self.pool.start(_LoadTask(self, key, kind, path, w, h, extra))
+
+    def _trim(self):
+        """队列太长时丢掉**最老的一半**请求。
+
+        快滚时每换一窗就新建一整行卡片，几秒钟能排上千个请求；老请求对应的卡片
+        基本已经被 `deleteLater()`（画面早滚过去了），就算解码出来也是贴给死控件，
+        还会把真正可见的那几张挤到队尾。直接给空图让它们保持占位图即可。
+
+        v2.3.0：**只丢 `_normal`**（后台深层档）—— `_urgent` 是用户眼睛正盯着的那一屏，
+        丢它等于丢画面。
+        """
+        keys = list(self._normal.keys())
+        for key in keys[:max(1, len(keys) // 2)]:
+            self._normal.pop(key, None)
+            cbs = self._waiting.pop(key, None) or []
+            for cb in cbs:
+                try:
+                    cb(QPixmap())
+                except (RuntimeError, TypeError):
+                    pass
+
+    def _on_ready(self, key, img, ok):
+        self._inflight = max(0, self._inflight - 1)
+        cbs = self._waiting.pop(key, None) or []
+        self._pump()                    # 空出一个线程 → 立刻喂下一张（优先 urgent）
+        if not ok or not cbs:
+            return
+        pm = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
+        for cb in cbs:
+            try:
+                cb(pm)
+            except (RuntimeError, TypeError):
+                pass
+
+    def shutdown(self):
+        self._dead = True
+        try:
+            self.pool.clear()               # 排队中的直接清掉
+        except Exception:
+            pass
+        try:
+            self.pool.waitForDone(1500)     # 单张解码 ~37ms，正常立刻返回
+        except Exception:
+            pass
+
+
+_LOADER = None
+
+
+def cover_loader():
+    global _LOADER
+    if _LOADER is None:
+        app = QApplication.instance()
+        _LOADER = _CoverLoader(app)
+        try:
+            app.aboutToQuit.connect(_LOADER.shutdown)
+        except Exception:
+            pass
+    return _LOADER
+
+
+def cover_async(key, path, w, h, cb, urgent=True):
+    """异步取海报：解码完成后在主线程回调 `cb(QPixmap)`（失败给空图）。
+
+    `urgent` 默认 **True** —— 走这条的几乎都是「用户马上要看到的图」（卡片 bind、
+    视口外几行预取）。只有启动预载入的**深层档**传 False：它在后台慢慢补，
+    用户一滚屏就自动让路（见 `_CoverLoader` 里的两级队列）。
+    """
+    cover_loader().request(key, "cover", path, w, h, None, cb, urgent=urgent)
+
+
+def avatar_async(key, path, size, cb, bg="#27272a", glow=None, glow_w=0):
+    """异步取圆形头像：回调 `cb(QPixmap)`，画布是 `size + 2×glow_w`。"""
+    cover_loader().request(key, "avatar", path, size, size,
+                           {"bg": bg, "glow": glow, "glow_w": glow_w}, cb, urgent=True)
 
 
 def _label(text, size=12, bold=False, color="#ecedee", wrap=False, shadow=False):

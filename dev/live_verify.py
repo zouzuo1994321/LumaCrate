@@ -100,6 +100,44 @@ def wtitle(h):
     return b.value
 
 
+def win_probe(h):
+    """一句话说清 hwnd 此刻的状态，专治「grabWindow 返回 0x0 却不知为何」。
+
+    v2.1.6 踩到：工具窗连抓 3 张 0x0，日志只写「0x0」，
+    无法区分 ① 句柄已失效（窗口被销毁）② 句柄还在但没绘制/被最小化
+    ③ hwnd 根本不是窗口。三者修法完全不同，所以先把状态打出来。
+    """
+    if not h:
+        return "hwnd=0（没拿到句柄）"
+    try:
+        is_win = bool(u32.IsWindow(h))
+    except Exception:
+        is_win = False
+    r = wt.RECT()
+    try:
+        rect_ok = bool(u32.GetWindowRect(h, ctypes.byref(r)))
+    except Exception:
+        rect_ok = False
+    w = (r.right - r.left) if rect_ok else -1
+    ht = (r.bottom - r.top) if rect_ok else -1
+    try:
+        vis = bool(u32.IsWindowVisible(h))
+        icon = bool(u32.IsIconic(h))
+    except Exception:
+        vis = icon = False
+    try:
+        pid = wpid(h)
+    except Exception:
+        pid = -1
+    try:
+        title = wtitle(h)
+    except Exception:
+        title = ""
+    # 尺寸为 0 且 IsWindow=True，多半是窗口被 hide() 了（Qt 侧 hide 不销毁句柄）
+    return ("hwnd=%s IsWindow=%s rect_ok=%s size=%sx%s visible=%s iconic=%s "
+            "pid=%s title=%r" % (h, is_win, rect_ok, w, ht, vis, icon, pid, title))
+
+
 def find_window(exe_name, extra, timeout=60, title_sub=None):
     """找主窗口。
 
@@ -142,7 +180,7 @@ def click(hwnd, x, y):
         time.sleep(0.08)
 
 
-def grab(app, hwnd, tries=20, gap=0.4, settle=40):
+def grab(app, hwnd, tries=20, gap=0.4, settle=40, label=""):
     """grabWindow 偶发只返回 1x1（窗口尚未真正绘制 / 被遮挡 / 刚恢复未重绘）。
 
     实测：同一 exe 连跑两次，第二次所有页面截图都成了 1x1，害得把上一轮的好图覆盖掉。
@@ -156,6 +194,9 @@ def grab(app, hwnd, tries=20, gap=0.4, settle=40):
     点开「全部」后头几秒抓到的仍是首页（1118 ≥ 300）就直接收工，
     而海报墙实际要 **~15 秒**才画满（dev/_probe_live_actors.py 实测第 6 帧才跳到 77287）。
     所以改成**不提前 break**，固定采样 settle 帧取最亮的一帧。
+
+    v2.1.6 追加：抓失败（返回 <=1x1）时打印 `win_probe(hwnd)`，把「句柄已销毁」与
+    「句柄还在但没绘制」分开 —— 只写「0x0」时无从归因，白跑一整轮真机验收。
     """
     pm = app.primaryScreen().grabWindow(hwnd)
     for _ in range(tries):
@@ -177,6 +218,9 @@ def grab(app, hwnd, tries=20, gap=0.4, settle=40):
             if n > best_n:
                 best, best_n = cand, n
         pm = best
+    else:
+        print("  [抓取诊断]%s %s" % (" " + label if label else "", win_probe(hwnd)),
+              flush=True)
     return pm
 
 
@@ -269,6 +313,34 @@ def find_window_ex(exe_name, extra, exclude=(), timeout=25, title_sub=""):
     return None
 
 
+def revalidate(exe_name, extra, hwnd, exclude=(), title_sub="", timeout=8):
+    """工具窗口句柄自愈：句柄失效 / 被隐藏 / 尺寸归零时，按标题重新找回来。
+
+    v2.1.6 踩到：工具窗连抓 3 张 0x0，而**上一张还是好的**。
+    与其猜，不如每次抓图前先验一次句柄：活着就原样返回，死了就重新枚举，
+    并把现场打出来（谁失效、pid 下还剩哪些窗口）。
+    """
+    if hwnd:
+        try:
+            if u32.IsWindow(hwnd):
+                r = wt.RECT()
+                u32.GetWindowRect(hwnd, ctypes.byref(r))
+                if r.right - r.left > 300 and r.bottom - r.top > 200:
+                    u32.ShowWindow(hwnd, 9)   # SW_RESTORE：被最小化也能抓
+                    return hwnd
+        except Exception:
+            pass
+        print(f"[自愈] 窗口句柄不可用 → 重新查找。现场：{win_probe(hwnd)}", flush=True)
+        dump_windows(pids_of_exe(exe_name) | set(extra), "句柄失效现场")
+    found = find_window_ex(exe_name, extra, exclude=exclude,
+                           title_sub=title_sub, timeout=timeout)
+    if found:
+        print(f"[自愈] 找回窗口 hwnd={found} {win_probe(found)}", flush=True)
+    else:
+        print("[自愈] 没找回来（窗口可能真的被关掉了）", flush=True)
+    return found
+
+
 VK_RETURN, WM_KEYDOWN, WM_KEYUP = 0x0D, 0x0100, 0x0101
 
 
@@ -315,6 +387,50 @@ def press_ok(hwnd, tries=4):
         if not u32.IsWindow(hwnd):
             return True
     return not bool(u32.IsWindow(hwnd))
+
+
+def accent_button_center(pm, y0=0, y1=380, x_ratio=0.5, min_run=40):
+    """在截图里找「强调色实心按钮」的中心，返回 (x, y) 或 None。
+
+    为什么不用坐标表：`dedupe_start_btn` 是 `dev/_scratch/ui_coords.py` 在**离屏**工具窗
+    上算的，离屏窗口与真机 1336×999 尺寸不同；「开始检测」是**右对齐**按钮，宽度一变
+    就整体漂走。实测 v2.1.6 那轮它点在了空白处 —— 后果是 34/35 两张图**字节完全相同**
+    （进度条停在 0%，日志却写「抓取成功」），这类静默失败比报错难查得多。
+
+    做法：投给真实窗口的点击必须是**屏幕绝对坐标**，而按钮位置能从截图里读出来 ——
+    强调色按钮是一片高饱和实心块（宽 ~80px、高 ~31px），同页的圆形单选/方形勾选
+    每行只有十来个像素，用「每行命中数 ≥ min_run」就能把它们滤掉。
+    """
+    img = pm.toImage()
+    W, H = img.width(), img.height()
+    y1 = min(y1, H)
+    x_start = int(W * x_ratio)
+    rows = {}
+    for y in range(max(0, y0), y1):
+        n, xmin, xmax = 0, W, -1
+        for x in range(x_start, W):
+            c = img.pixelColor(x, y)
+            r, g, b = c.red(), c.green(), c.blue()
+            if r > 150 and (r - g) > 55 and (r - b) > 25:
+                n += 1
+                if x < xmin:
+                    xmin = x
+                if x > xmax:
+                    xmax = x
+        if n >= min_run:
+            rows[y] = (xmin, xmax)
+    if not rows:
+        return None
+    ys = sorted(rows)
+    band = [ys[0]]
+    for y in ys[1:]:
+        if y - band[-1] <= 2:
+            band.append(y)
+        else:
+            break                      # 取最靠上的那一块，标题/表头不会是高饱和实心块
+    xs0 = min(rows[y][0] for y in band)
+    xs1 = max(rows[y][1] for y in band)
+    return (xs0 + xs1) // 2, (band[0] + band[-1]) // 2
 
 
 def bottom_button_centers(pm):
@@ -649,8 +765,10 @@ def main():
                 print(f"[点击] 工具·演员刮削 @({nx},{ny})", flush=True)
                 click(dlg, nx, ny)
                 time.sleep(2.0)
+                dlg = revalidate(exe_name, {proc.pid}, dlg, exclude={hwnd},
+                                 title_sub="工具") or dlg
                 out = os.path.join(SHOT_DIR, "33_live_tools_scraper.png")
-                pm = grab(app, dlg)
+                pm = grab(app, dlg, label="33_live_tools_scraper")
                 print(f"  [抓取] {pm.width()}x{pm.height()} -> {os.path.basename(out)} "
                       f"{pm.save(out)}", flush=True)
 
@@ -662,23 +780,52 @@ def main():
                 print(f"[点击] 工具·重复检测 @({nx},{ny})", flush=True)
                 click(dlg, nx, ny)
                 time.sleep(2.0)
+                dlg = revalidate(exe_name, {proc.pid}, dlg, exclude={hwnd},
+                                 title_sub="工具") or dlg
                 out = os.path.join(SHOT_DIR, "34_live_tools_dedupe.png")
-                pm = grab(app, dlg)
+                pm = grab(app, dlg, label="34_live_tools_dedupe")
                 print(f"  [抓取] {pm.width()}x{pm.height()} -> {os.path.basename(out)} "
                       f"{pm.save(out)}", flush=True)
                 # 真按一次「开始检测」，确认后台线程 + 失效行剪枝 + 结果树在打包版里跑得通。
                 # 真机 4.8 万条要逐条 os.path.exists 校验，实测 ~880 条/秒 → 全量约 57 秒；
                 # 等 12 秒只能截到 24%、55 秒才到 96%（v1.24.0 踩了两次），给足 85 秒。
-                db_start = coords.get("dedupe_start_btn")
-                if db_start:
-                    bx, by = db_start
-                    print(f"[点击] 开始检测 @({bx},{by})", flush=True)
+                #
+                # ⚠ 坐标不再取 `coords["dedupe_start_btn"]`：那是离屏工具窗算出来的，
+                # 真机窗口更宽、按钮右对齐 → 点空。改成从**刚抓的这张图**里认出强调色
+                # 实心块再点（见 accent_button_center 的注释）。
+                spot = accent_button_center(pm)
+                if spot is None and coords.get("dedupe_start_btn"):
+                    spot = tuple(coords["dedupe_start_btn"])
+                    print("[警告] 截图里没认出「开始检测」，退回坐标表", flush=True)
+                if spot:
+                    bx, by = spot
+                    print(f"[点击] 开始检测 @({bx},{by})（截图定位）", flush=True)
                     click(dlg, bx, by)
                     time.sleep(85.0)
+                    dlg = revalidate(exe_name, {proc.pid}, dlg, exclude={hwnd},
+                                     title_sub="工具") or dlg
                     out = os.path.join(SHOT_DIR, "35_live_tools_dedupe_done.png")
-                    pm = grab(app, dlg)
+                    # 文件名里的 "_done" 是历史包袱（v1.24.0 起的编号，被 7 个历史脚本共用），
+                    # 实际拍的是「检测进行中」：本机 51537 条、媒体库路径全在 NAS 映射盘
+                    # （W:/X:/Y:），逐条 os.path.exists 走 SMB ≈ 94 条/秒，全量要 ~9 分钟，
+                    # 85 秒只能到 15%。这一步的验收目标是「duplicates 模块能被导入 +
+                    # 后台线程真的在跑 + 失效行剪枝不炸」，进度推进即达标，不必等满。
+                    pm = grab(app, dlg, label="35_live_tools_dedupe_done")
                     print(f"  [抓取] {pm.width()}x{pm.height()} -> {os.path.basename(out)} "
                           f"{pm.save(out)}", flush=True)
+                    if pm.width() > 1:
+                        # 静默失败兜底：没点中的话 34/35 会字节完全相同（进度条还在 0%）。
+                        try:
+                            import hashlib
+                            h34 = hashlib.md5(open(os.path.join(
+                                SHOT_DIR, "34_live_tools_dedupe.png"), "rb").read()).hexdigest()
+                            h35 = hashlib.md5(open(out, "rb").read()).hexdigest()
+                            print("  [判定] 检测是否真跑起来：%s（34=%s 35=%s）"
+                                  % ("否 —— 两图完全相同，按钮没点中"
+                                     if h34 == h35 else "是", h34[:8], h35[:8]),
+                                  flush=True)
+                        except Exception as e:
+                            print("  [判定] 比对失败：%s" % e, flush=True)
 
             u32.PostMessageW(dlg, WM_CLOSE, 0, 0)
             time.sleep(1.0)

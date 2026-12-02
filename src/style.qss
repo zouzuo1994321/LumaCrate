@@ -86,6 +86,20 @@ QFrame#TopBar {
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
 }
 
+/* ---------- 「进阶设置」分隔线（v2.1.7 · 反馈 39-4） ----------
+   一条横线 + 中间一颗可点的文字按钮（`QPushButton#SectionToggle`）。
+   为什么用按钮而不是 QLabel：它要能展开 / 收起，QLabel 得另装事件过滤器
+   —— 又多一处「必须被持有引用」的坑（见侧栏外链那条）。
+   ⚠ 全局 `QPushButton{padding:7px 14px}` 会把这条细线撑高，必须显式覆盖 padding；
+     但**不能**在这里写 min-width，否则会盖掉控件自己的尺寸（同 compact 按钮那个坑）。 */
+QFrame#HairLine { background: rgba(255, 255, 255, 0.10); border: none; }
+QPushButton#SectionToggle {
+    background: transparent; border: none; border-radius: 8px; padding: 2px 8px;
+    color: #8a8a94; font-size: 11px; font-weight: 600; letter-spacing: 1.2px;
+}
+QPushButton#SectionToggle:hover { color: __ACCENT__; background: transparent; }
+QPushButton#SectionToggle:pressed { color: __ACCENT_DARK__; background: transparent; }
+
 /* ---------- 按钮（HeroUI 变体：solid / flat / bordered / light） ---------- */
 /* 默认按钮 = bordered：content2 底 + divider 描边，无彩色。
    ⚠ 横向内边距**保持 v1 的 14px**（HeroUI 官网是 16px）：按钮的 sizeHint 宽度直接
@@ -291,6 +305,16 @@ QComboBox:focus, QTimeEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
     border-color: __ACCENT__;
 }
 QComboBox::drop-down { border: none; width: 24px; }
+/* v2.1.6（反馈 2）：所有下拉框右侧补一个向下的小三角。
+   ⚠ 原来只有 `::drop-down { width: 24px; }`，**没有 `::down-arrow`** ——
+     Qt 在 QSS 接管了 drop-down 之后就不画原生箭头了，右边那一块是纯空的
+     （真机截图里「180 天半衰期（推荐）」框右侧什么都没有）。
+   ⚠ 与 SpinBox 同一套 PNG（glyphs.py 的圆头折线），`color:` 对箭头无效。
+   ⚠ 不要给 `::drop-down` 补 padding/min-width，会把文字区压窄。 */
+QComboBox::down-arrow {
+    image: __GLYPH_DOWN__;
+    width: 12px; height: 12px;
+}
 
 /* ---------- 数值框的上下微调箭头 ----------
    只给容器写 padding/border 时，Qt 仍按系统默认画 ::up-button/::down-button，
@@ -338,11 +362,38 @@ QSpinBox::down-arrow, QDoubleSpinBox::down-arrow, QTimeEdit::down-arrow {
     image: __GLYPH_DOWN__;
     width: 11px; height: 11px;
 }
+/* ★ v2.1.8（0154）「黑框」**真定案** —— 病灶是 `padding`，不是填充色。
+   ============================================================
+   像素实测（真机设置窗 1:1 抓图 + 离屏矩阵探针，两条路结论一致）：
+     描边(#48484a) → 填充(#28282f) ×6 → 条目区(#35353b) ×余下
+   也就是弹层顶部/底部各压着一条 **6px 暗带**，横贯整个弹层宽度。
+   用户连续三轮反馈的「上下两道黑边 / 一圈黑框」就是它。
+
+   6px 从哪来？`QAbstractItemView` 是 `QAbstractScrollArea`，
+   **QSS 的 padding 会转成 viewport 的 margin**：
+     实测 padding:4 + border:1 → frameWidth=5、viewport.contentsMargins=(5,5,5,5)
+   viewport 之外那圈只能露出 view 自己的 background，而 viewport 里的条目区
+   恒等于「background + 13」（叠了 6% 白：40→53、53→65），两者永远差一档。
+   ⇒ 唯一解：**padding:0**，viewport 铺满，暗带 6px → 0，通体一色。
+
+   三条实测红线（都试过、都翻车）：
+   ① 填充必须**不透明实色**。半透明时同一层 rgba 叠在「黑底」与「条目区」上
+      会算出两个色，padding 带与条目区再次分家。
+   ② **绝不能写 `::item`**（含 `::item{padding}` / `::item:selected`）。
+      一旦写了，Qt 改走 QSS 分支绘制条目：`selection-background-color` 失效，
+      且首项高亮块会被画成 **2 倍行高**（实测行高 24px、高亮 27px 起，
+      加 `:selected` 后直接盖住下一项）。条目左内缩用 Qt 自带的 11px 即可。
+   ③ `::item { margin }` 同样禁用 —— margin 也会撑大 frameWidth，
+      实测 margin:3px 5px → frameWidth 又回到 5、6px 暗带重新出现。
+   ⚠ 也不要修饰弹层**容器窗口**（QComboBoxPrivateContainer）：对它
+     setStyleSheet 染色**逐像素完全无效**（被 view 完整覆盖、根本不画），
+     而设 WA_TranslucentBackground 会整块纯黑、改 windowFlags 会多出一堆空窗口，
+     两次翻车记录见 uiwin.py::polish_combo。 */
 QComboBox QAbstractItemView {
-    background: rgba(24, 24, 27, __DLG__); color: #ecedee; outline: none;
-    border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 12px;
-    selection-background-color: rgba(__ACCENT__, 0.28); selection-color: #ffffff;
-    padding: 4px;
+    background: #2e2e37; color: #ecedee; outline: none;
+    border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px;
+    selection-background-color: rgba(__ACCENT__, 0.30); selection-color: #ffffff;
+    padding: 0px;
 }
 
 /* ---------- 卡片 ---------- */
@@ -372,6 +423,11 @@ QListWidget::item { padding: 6px 6px; border-radius: 10px; }
    全局 padding 会让 44 的行高再被吃掉 10px。单独压到 2px。
    ⚠ 只改 padding，不要写 height/min-height（会盖掉按条目数自适应的 setFixedHeight）。 */
 QListWidget#LibList::item { padding: 2px 4px; border-radius: 10px; }
+/* v2.1.9（反馈 3·导航菜单）：这一列的行内控件最高的是 26px 的自绘开关。
+   全局 `padding: 6px` 把 38 的行砍成 26 的内容区，行内布局再留 3px 上下边距 →
+   开关底部 3px 被父控件裁掉（截图里「开关显示不全」的真因）。
+   上下 padding 归零、左右保留 6px 让高亮块仍有内缩。 */
+QListWidget#NavList::item { padding: 0px 6px; border-radius: 10px; }
 QListWidget::item:hover { background: rgba(255, 255, 255, 0.06); }
 QListWidget::item:selected { background: rgba(__ACCENT__, 0.22); color: #ffffff; }
 QListWidget::item:checked { color: #fafafa; }

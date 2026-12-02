@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -44,6 +45,7 @@ import player as player_mod     # v2.0.6：重复检测结果里「打开影片�
 import prefs as prefs_mod          # v1.43.0：偏好管理（番号级收藏 / 评分 / 人物收藏置顶）
 from ui_cleanup import PeopleCleanDialog   # v1.43.0：演员库清理
 import tagopt as tagopt_mod
+import thumbs
 import ui_imagedetect              # v1.30.0 反馈 2：图像检测
 import ui_manualedit               # v1.30.0 反馈 3：手动修改
 import ui_actorcheck               # v1.31.0 反馈 3：演员检测
@@ -79,7 +81,12 @@ def cf_browser_snapshot_path():
 # v1.22.0：再整体加大一档 —— 用户反馈「提高行距以保证按钮完整显示」，行内 28~30px 的
 # ↑/↓/测试 等窄按钮原来贴边（行高 = 按钮高 + 上下边距刚好相等），字体降级/DPI 缩放时
 # 底部会被裁掉一截。这里把每行高度提到「按钮高 + 16px 呼吸」。
-NAV_ROW_H = 52          # 导航菜单每行高度（含 ↑/↓ + 开关）
+# v2.1.8（反馈 4「优化压缩导航菜单的高度」）：52 → 38，行内按钮 32×28 → 30×24、
+#   行内边距 6 → 3。原 52 = 28（按钮）+ 上下各 6（内边距）+ 列表项 padding 5×2 左右，
+#   9 行连列表留白吃掉 482px（52×9 + 14），用户截图里「导航菜单」一块占了半屏。
+#   现在同口径 356px（38×9 + 14），省下 126px。38 仍比按钮高多 8px 余量，
+#   字体降级 / 125% 缩放也裁不到箭头。
+NAV_ROW_H = 38          # 导航菜单每行高度（含 ↑/↓ + 开关）
 SRC_ROW_H = 44          # 数据源每行高度（描述允许换到第 2 行 + ↑/↓/测试）
 # v1.14.0 反馈 6：媒体库列表每行也要留足高度 —— 原来用 row.sizeHint()，
 # 行内的「编辑/扫描/删除」按钮被压得底部缺一截（截图为证）。
@@ -1064,7 +1071,9 @@ class CloudflareDialog(GlassDialog):
         self.btn_adv.toggled.connect(self._toggle_adv)
         v.addWidget(self.btn_adv)
 
-        self.adv = QWidget()
+        # ⚠ 带 parent（v2.1.8）：下一段会 `setVisible(False)`，无父控件时一旦被 True 化
+        #   就会变成顶层窗口（同 PosterCard 的 sub/crew 一类缺陷）。
+        self.adv = QWidget(self)
         av = QVBoxLayout(self.adv)
         av.setContentsMargins(0, 2, 0, 0)
         av.setSpacing(5)
@@ -2058,6 +2067,120 @@ class DupDeleteDialog(GlassDialog):
                              "下次扫描若仍能扫到这些文件，它们会重新入库。")
 
 
+class RankBars(QWidget):
+    """高频榜 / 分布：**自绘**「名称 ｜ 数值 ｜ 数值条」三列栅格（v2.1.8 反馈 3）。
+
+    为什么不再用 QLabel + 空格补齐：
+      旧实现是把三段拼成一行富文本，靠「按像素补 `&nbsp;`」对齐。可这字体是
+      「Consolas + 中文回退」的混合排版 —— 一个汉字占 2 个等宽格、阿拉伯数字只占 1 个，
+      而 `QFontMetrics.horizontalAdvance` 量的是**整串**宽度，补空格的取整误差在
+      每条目上累计 → 数值列左边界逐行漂 1~3px、条形起点逐行漂 2~6px。
+      用户截图里「文字、数值、数值条没有对齐」就是这个（截图 2 的「系列/入库月」列最明显）。
+
+    `paintEvent` 直接按**固定像素栅格**画，字体怎么回退都不会错位：
+        |<-- 名称 W1 -->| |<- 数值 W2 ->| |<-- 条 W3 -->|
+      名称左对齐 + 超宽省略号；数值右对齐（个位始终对齐）；条形从同一 x 起画，
+      宽 = 计数 / 最大值 × W3，高 6px、圆角 3px，带一条极淡的轨道底。
+    行高 = 字体行高 + 5，与旧 QLabel 的视觉密度一致。
+    """
+
+    ROW_GAP = 5
+    NAME_RATIO = 0.56       # 名称列占「名称+数值」可用宽的 56%（中文名更长）
+    CNT_PAD = 10
+    BAR_H = 6
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._items = []
+        self._accent = "#f31260"
+        self._show_bar = True
+        self._limit = 16
+        f = QFont(self.font())
+        f.setPixelSize(12)
+        self.setFont(f)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setAttribute(Qt.WA_StyledBackground, False)
+
+    # ---- 数据 ----
+    def set_items(self, items, accent="#f31260", show_bar=True, limit=16):
+        self._items = [(str(n), int(c)) for n, c in list(items)[:limit]
+                       if c is not None]
+        self._accent = accent or "#f31260"
+        self._show_bar = show_bar
+        self.setToolTip("\n".join("%s  %s" % (n, format(c, ","))
+                                 for n, c in self._items) or "—")
+        self.updateGeometry()
+        self.update()
+
+    def rows(self):
+        return max(1, len(self._items))
+
+    # ---- 尺寸 ----
+    def _row_h(self):
+        return self.fontMetrics().height() + self.ROW_GAP
+
+    def sizeHint(self):
+        return QSize(210, self.rows() * self._row_h())
+
+    def minimumSizeHint(self):
+        # ⚠ 必须给一个小的最小宽 —— 返回真实内容宽会把网格列顶宽（Qt 老坑）
+        return QSize(80, self.rows() * self._row_h())
+
+    # ---- 绘制 ----
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.TextAntialiasing, True)
+            fm = self.fontMetrics()
+            row_h = self._row_h()
+            w = self.width()
+            if not self._items:
+                p.setPen(QColor("#6b6b73"))
+                p.drawText(self.rect().adjusted(0, 0, 0, 0), Qt.AlignTop | Qt.AlignLeft, "—")
+                return
+            accent = QColor(self._accent)
+
+            # ---- 栅格 ----
+            cnt_texts = [format(c, ",") for _n, c in self._items]
+            cnt_w = max(fm.horizontalAdvance(t) for t in cnt_texts) + self.CNT_PAD
+            rest = max(60, w - cnt_w - 6)                # 名称 + 条 共用
+            bar_w = 0
+            if self._show_bar:
+                # 条形最多占 rest 的 42%，最少 34px；剩余全给名称，保证能读出名字
+                bar_w = max(34, min(int(rest * 0.42), 150))
+            name_w = max(24, rest - bar_w - (6 if bar_w else 0))
+            x_cnt_right = name_w + cnt_w                  # 数值列右边界
+            x_bar = x_cnt_right + 6                       # 条形起点（固定！）
+
+            top = max(c for _n, c in self._items) or 1
+            for i, ((name, cnt), ctext) in enumerate(zip(self._items, cnt_texts)):
+                y = i * row_h
+                baseline_box = QRectF(0, y, name_w, row_h)
+                # 名称：左对齐 + 省略号（elidedText 按真实像素裁，不折行）
+                p.setPen(QColor("#a1a1aa"))
+                p.drawText(baseline_box, Qt.AlignLeft | Qt.AlignVCenter,
+                           fm.elidedText(name, Qt.ElideRight, name_w))
+                # 数值：右对齐到固定边界 —— 这是「对齐」的关键，不靠空格凑
+                p.setPen(QColor("#e4e4e7"))
+                p.drawText(QRectF(name_w, y, cnt_w, row_h),
+                           Qt.AlignRight | Qt.AlignVCenter, ctext)
+                if not bar_w:
+                    continue
+                # 条形：轨道（极淡）+ 实条（accent），同一 x 起画、同高、圆角
+                by = y + (row_h - self.BAR_H) // 2
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(255, 255, 255, 14))
+                p.drawRoundedRect(QRectF(x_bar, by, bar_w, self.BAR_H), 3, 3)
+                frac = cnt / float(top)
+                fill = max(2.0, bar_w * frac)
+                c = QColor(accent)
+                p.setBrush(c)
+                p.drawRoundedRect(QRectF(x_bar, by, fill, self.BAR_H), 3, 3)
+        finally:
+            p.end()
+
+
 class SettingsDialog(QDialog):
     # ★ v1.40.7（本轮）：**固定默认尺寸 1320×960**，切页不再让窗口长高/收矮。
     # 用户反馈原文：「界面默认大小改为 1320x960px，不随着工具内的内容进行调整，
@@ -2586,6 +2709,15 @@ class SettingsDialog(QDialog):
                     w = it.widget()
                     if w is None:
                         continue
+                    # v2.1.8：**跳过被显式隐藏的子项**（「进阶设置」折叠体）。
+                    # 不跳会怎样：折叠起来的高度照样算进画布 → 画布停在展开时的
+                    # 1586px，滚动条拉得到底但下面全是空白，看着像「页面坏了」。
+                    # 用 isHidden()（自己被 hide）而不是 isVisible()（父隐藏也算 False）。
+                    try:
+                        if w.isHidden():
+                            continue
+                    except RuntimeError:
+                        continue
                     h = 0
                     # 折行标签优先按真实宽算（`sizeHint()` 是「宽度未知」的保守估算）
                     try:
@@ -3036,6 +3168,11 @@ class SettingsDialog(QDialog):
         g1 = QGroupBox("导航菜单")
         g1v = QVBoxLayout(g1)
         self.nav_list = QListWidget()
+        # v2.1.9（反馈 3）：单独命名 → `style.qss` 里把这一列的 item 上下 padding
+        #   从全局 6px 压到 0。全局 6px 会把 38px 的行砍成 26px 的内容区，而开关
+        #   本身就是 26px 高 —— 再叠上行内布局的 3px 上下边距，开关底部 3px 直接
+        #   被父控件裁掉（用户截图里「开关显示不全」就是这条）。
+        self.nav_list.setObjectName("NavList")
         # 高度由 _rebuild_nav_list 按条目数自适应：原来写死 360，7 行只占一半，
         # 下方留了一大片空白（v1.13.0 反馈 7）。
         g1v.addWidget(self.nav_list)
@@ -3083,14 +3220,15 @@ class SettingsDialog(QDialog):
             li = QListWidgetItem(self.nav_list)
             row = QWidget()
             h = QHBoxLayout(row)
-            h.setContentsMargins(6, 6, 6, 6)
+            # v2.1.8（反馈 4）：行内边距 6 → 3，按钮 32×28 → 30×24，配合 NAV_ROW_H=38
+            h.setContentsMargins(6, 3, 6, 3)
             h.addWidget(QLabel(item["label"]))
             h.addStretch(1)
             # ↑/↓ 用 compact_button：全局 QSS 的 padding:7px 14px 会把 30px 宽按钮的
             # 内容区压成负数 → 箭头看不见（v1.11.1 修复「按钮不显示」）
-            up = compact_button("↑", 32, 28, "上移")
+            up = compact_button("↑", 30, 24, "上移")
             up.clicked.connect(lambda _c, k=item["key"]: self._move_nav(k, -1))
-            down = compact_button("↓", 32, 28, "下移")
+            down = compact_button("↓", 30, 24, "下移")
             down.clicked.connect(lambda _c, k=item["key"]: self._move_nav(k, 1))
             sw = ToggleSwitch(checked=item.get("visible", True))
             sw.toggled.connect(lambda c, k=item["key"]: self.s.set_nav_visible(k, c))
@@ -3322,6 +3460,15 @@ class SettingsDialog(QDialog):
         # 即使窗口被拉高、画布锁定后也不让组框被布局压扁（数据源 g0 在下方单独钉）。
         QTimer.singleShot(0, lambda box=ge, lay=geh: self._pin_min_height(box, lay))
 
+        # ★ v2.1.8（反馈 2）：「进阶设置」折叠体的容器 —— **先建出来，稍后再入布局**。
+        #   g0（数据源）/ g2（策略）会 add 到这个 advv 里；而它在页面上的位置要排在
+        #   「执行」组框**之后**，所以这里只创建不 `v.addWidget`，等 g3 建好再一起加。
+        adv = QWidget(self)
+        advv = QVBoxLayout(adv)
+        advv.setContentsMargins(0, 0, 0, 0)
+        advv.setSpacing(5)
+        self._sc_adv_body = adv
+
         # 模块三：数据源（自上而下依次尝试，命中后补其缺失字段）
         g0 = QGroupBox("演员刮削数据源（自上而下依次尝试，命中后补其缺失字段）")
         g0v = QVBoxLayout(g0)
@@ -3495,7 +3642,8 @@ class SettingsDialog(QDialog):
         # `_pin_min_height()` 内部改成**逐子项 sizeHint 累加**（与 `_content_height`
         # 同一套算法），取到的才是 262 这个真实需求。
         QTimer.singleShot(0, lambda box=g0, lay=g0v: self._pin_min_height(box, lay))
-        v.addWidget(g0)
+        # ★ v2.1.8（反馈 2）：数据源不再直接挂到页面，改为进「进阶设置」（见下方 `_sc_adv`）。
+        advv.addWidget(g0)
 
         # 策略
         g2 = QGroupBox("刮削策略")
@@ -3580,7 +3728,7 @@ class SettingsDialog(QDialog):
             nf.addWidget(QLabel(lab), r, c)
             nf.addWidget(wid, r, c + 1)
         g2v.addLayout(nf)
-        v.addWidget(g2)
+        advv.addWidget(g2)          # v2.1.8：策略也进「进阶设置」
         QTimer.singleShot(0, lambda box=g2, lay=g2v: self._pin_min_height(box, lay))
 
         # 执行：四种刮削模式（v1.22.0 反馈 1 —— 全量 / 增量 / 补齐 / 修复）
@@ -3683,6 +3831,30 @@ class SettingsDialog(QDialog):
         #   底部留白归 stack，与执行区无关）。
         v.addWidget(g3)
         QTimer.singleShot(0, lambda box=g3, lay=g3v: self._pin_min_height(box, lay))
+
+        # ★ v2.1.8（反馈 2）：**执行上移、数据源与策略折叠**。
+        #   用户原话：「把执行放到数据源上面。和智能推荐一样，把数据源和策略都放到
+        #   本工具的进阶设置中去，平时默认折叠。」
+        #   注意**加入布局的顺序**才是屏幕上的顺序：上面 ge 先入，接着 g3，
+        #   最后才是这条分割线 + 折叠体（g0 数据源 / g2 策略都 add 进 advv）。
+        #   折叠体的建法照抄 `_build_smart()`：`_divider_toggle` 出线 + 按钮，
+        #   状态用闭包 `_state` 记（**不能读 `isVisible()`** —— 页面没显示时恒 False，
+        #   一进页面就「反着翻」）。
+        _sc_adv_open = bool(sc.get("advanced_open", False))
+        sc_head, self.sc_adv_btn = self._divider_toggle("进阶设置", _sc_adv_open)
+        adv.setVisible(_sc_adv_open)
+
+        def _toggle_sc_adv(_checked=False, _state={"open": _sc_adv_open}):
+            _state["open"] = not _state["open"]
+            adv.setVisible(_state["open"])
+            self.sc_adv_btn.setText("进阶设置  ▲" if _state["open"] else "进阶设置  ▼")
+            self.s.set_scraper(advanced_open=_state["open"])
+            # 折叠后画布要跟着收矮（否则底部一大片空白 + 滚动条能拉到底）
+            self._refresh_frozen_height(page)
+
+        self.sc_adv_btn.clicked.connect(_toggle_sc_adv)
+        v.addWidget(sc_head)
+        v.addWidget(adv)
 
         self._refresh_scraper_stats()
         # v1.43.1（反馈 1 真因）：只把页面改回 lock_height 还不够 —— **组框自身**
@@ -4442,8 +4614,325 @@ class SettingsDialog(QDialog):
         g2v.addLayout(bf)
         v.addWidget(g2)
 
+        # ---------------- v2.1.5：缩略图缓存 ----------------
+        g3 = QGroupBox("缩略图缓存")
+        g3v = QVBoxLayout(g3)
+        g3_hint = QLabel(rich(
+            "**为什么建议开**：海报大多在机械盘 / NAS 上，同一张图每换一屏都要重新读盘 + 解码"
+            "（单张 6~10ms，一屏 48 张 ≈ 300~700ms，快滚时就是「跟不上手」）。\n"
+            "开启后把卡片最终尺寸（158×236）落一份本地小 JPEG：命中时读盘 0.3ms 量级，"
+            "**约 20 倍**，而且不再受网络盘抖动影响。\n"
+            "缓存只存缩略图、不复制原图；文件放在软件目录下的 `thumb_cache/`，随时可整体清理。\n"
+            "海报被重新刮削替换时会自动失效（缓存键含文件修改时间），不需要手动清。"))
+        g3_hint.setWordWrap(True)
+        g3_hint.setStyleSheet("color:#a1a1aa;font-size:11px;")
+        g3v.addWidget(g3_hint)
+
+        self.ck_thumb = QCheckBox("启用缩略图缓存（关闭则每次重新解码）")
+        self.ck_thumb.setChecked(bool(self.s.thumb.get("enabled", True)))
+        self.ck_thumb.toggled.connect(self._save_thumb_prefs)
+        g3v.addWidget(self.ck_thumb)
+
+        rowh = QHBoxLayout()
+        rowh.setSpacing(8)
+        rowh.addWidget(QLabel("缩略图质量"))
+        self.cb_thumb_q = QComboBox()
+        # v2.1.8（反馈 5「缩略图缓存默认为中」）：**中档提到第一项**并标注「默认」。
+        # 默认值本身一直是「中」（`config.DEFAULT_THUMB`），但下拉第一项是「高」，
+        # 用户打开这一页看到的第一眼、以及漏存配置时的回落项都像是「高」。
+        # 现在顺序 = 中 / 高 / 低，`findData` 失配也回落到 0（中）。
+        self.cb_thumb_q.addItem("中（默认：卡片尺寸无损，占用小）", "中")
+        self.cb_thumb_q.addItem("高（按原尺寸存，最清晰，占用最大）", "高")
+        self.cb_thumb_q.addItem("低（更省空间，放大略软）", "低")
+        _i = self.cb_thumb_q.findData(str(self.s.thumb.get("quality", "中")))
+        self.cb_thumb_q.setCurrentIndex(_i if _i >= 0 else 0)
+        self.cb_thumb_q.currentIndexChanged.connect(self._save_thumb_prefs)
+        rowh.addWidget(self.cb_thumb_q)
+        rowh.addStretch(1)
+        g3v.addLayout(rowh)
+
+        self.thumb_state = QLabel("—")
+        self.thumb_state.setWordWrap(True)
+        self.thumb_state.setStyleSheet("color:#71717a;font-size:11px;")
+        g3v.addWidget(self.thumb_state)
+
+        rowb = QHBoxLayout()
+        rowb.setSpacing(8)
+        self.b_thumb_build = QPushButton("开始缓存")
+        self.b_thumb_build.setObjectName("Primary")
+        self.b_thumb_build.setToolTip(
+            "把索引里所有海报按卡片尺寸预生成一份缩略图。已缓存的会跳过，\n"
+            "所以中断后再点一次就是「接着做」。")
+        self.b_thumb_build.clicked.connect(lambda: self._thumb_start(rebuild=False))
+        self.b_thumb_manage = QPushButton("管理缓存")
+        self.b_thumb_manage.setObjectName("Ghost")
+        self.b_thumb_manage.setToolTip("打开缓存目录（可以直接看文件、拷走或手动删）")
+        self.b_thumb_manage.clicked.connect(self._thumb_open)
+        self.b_thumb_rebuild = QPushButton("重构缓存")
+        self.b_thumb_rebuild.setObjectName("Ghost")
+        self.b_thumb_rebuild.setToolTip(
+            "清空后按**当前质量档**重新生成 —— 换了质量档、或者想清掉旧质量的残留时用。")
+        self.b_thumb_rebuild.clicked.connect(lambda: self._thumb_start(rebuild=True))
+        self.b_thumb_clear = QPushButton("清理缓存")
+        self.b_thumb_clear.setObjectName("Ghost")
+        self.b_thumb_clear.setToolTip("删除全部缩略图（不影响影片、不影响海报原图）")
+        self.b_thumb_clear.clicked.connect(self._thumb_clear)
+        for b in (self.b_thumb_build, self.b_thumb_manage,
+                  self.b_thumb_rebuild, self.b_thumb_clear):
+            rowb.addWidget(b)
+        rowb.addStretch(1)
+        g3v.addLayout(rowb)
+
+        self.thumb_prog = QProgressBar()
+        self.thumb_prog.setRange(0, 100)
+        self.thumb_prog.setValue(0)
+        self.thumb_prog.setTextVisible(True)
+        self.thumb_prog.hide()
+        g3v.addWidget(self.thumb_prog)
+        v.addWidget(g3)
+
+        # ---------------- v2.1.5：全文索引 ----------------
+        g4 = QGroupBox("全文索引（搜索加速）")
+        g4v = QVBoxLayout(g4)
+        g4_hint = QLabel(rich(
+            "顶栏搜索默认是 「LIKE '%词%'」 全表扫描 —— 5 万片实测 **240ms**。"
+            "建一份 FTS5 trigram 索引后同一查询 **1.3ms（185 倍）**。\n"
+            "· 覆盖 **片名 + 剧情 + 标签** 三列（只索引片名+标签会漏掉 339 条命中，所以宁可大一点）；\n"
+            "· 代价：索引约占 **130MB**、构建约 **13 秒**，建完后搜索即刻变快；\n"
+            "· **≥3 个字符**才会走索引（trigram 按 3 字切分），两个字/一个字的词仍走原路径；\n"
+            "· 扫描新增影片后索引会落后，落后超过 2% 自动退回原路径（不会搜不到新片），"
+            "重新点一次「构建」即可。"))
+        g4_hint.setWordWrap(True)
+        g4_hint.setStyleSheet("color:#a1a1aa;font-size:11px;")
+        g4v.addWidget(g4_hint)
+
+        self.fts_state = QLabel("—")
+        self.fts_state.setWordWrap(True)
+        self.fts_state.setStyleSheet("color:#71717a;font-size:11px;")
+        g4v.addWidget(self.fts_state)
+
+        rowf = QHBoxLayout()
+        rowf.setSpacing(8)
+        self.b_fts_build = QPushButton("构建 / 重建索引")
+        self.b_fts_build.setObjectName("Primary")
+        self.b_fts_build.clicked.connect(self._fts_build)
+        self.b_fts_drop = QPushButton("删除索引")
+        self.b_fts_drop.setObjectName("Ghost")
+        self.b_fts_drop.setToolTip("删掉索引，数据库体积立刻回落；搜索退回 LIKE（结果不变，只是慢）")
+        self.b_fts_drop.clicked.connect(self._fts_drop)
+        rowf.addWidget(self.b_fts_build)
+        rowf.addWidget(self.b_fts_drop)
+        rowf.addStretch(1)
+        g4v.addLayout(rowf)
+        v.addWidget(g4)
+
         v.addStretch(1)
+        self._thumb_refresh_state()
+        self._fts_refresh_state()
         return page
+
+    # ---------- v2.1.5：全文索引 ----------
+    def _fts_refresh_state(self, extra=""):
+        lb = getattr(self, "fts_state", None)
+        if lb is None:
+            return
+        try:
+            st = db.fts_stats()
+        except Exception as e:
+            lb.setText("全文索引状态读取失败：%s" % e)
+            return
+        if not st["supported"]:
+            lb.setText("当前 SQLite 不支持 FTS5 trigram —— 搜索继续走原有路径（结果不受影响）。")
+            return
+        if not st["rows"]:
+            lb.setText("尚未构建（搜索走 LIKE，结果正确，只是慢一些）。" + extra)
+            return
+        lb.setText("已索引 %s / %s 部 ｜ 状态：%s%s"
+                   % ("{:,}".format(st["rows"]), "{:,}".format(st["total"]),
+                      "可用" if st["fresh"] else "已落后（需重建，暂走 LIKE）", extra))
+
+    def _fts_build(self):
+        th = getattr(self, "_fts_th", None)
+        if th is not None and th.is_alive():
+            return
+        if QMessageBox.question(
+                self, "确认",
+                "构建全文索引？\n约 13 秒、占用约 130MB 数据库空间。\n"
+                "构建期间可以正常使用软件。") != QMessageBox.Yes:
+            return
+        self.b_fts_build.setEnabled(False)
+        self.fts_state.setText("正在构建…（约 13 秒）")
+        self._fts_result = None
+
+        def work():
+            try:
+                self._fts_result = ("ok", db.build_fts())
+            except Exception as e:
+                self._fts_result = ("err", "%s: %s" % (type(e).__name__, e))
+
+        self._fts_th = threading.Thread(target=work, daemon=True)
+        self._fts_th.start()
+        if getattr(self, "_fts_timer", None) is None:
+            self._fts_timer = QTimer(self)
+            self._fts_timer.setInterval(300)
+            self._fts_timer.timeout.connect(self._fts_poll)
+        self._fts_timer.start()
+
+    def _fts_poll(self):
+        if getattr(self, "_fts_result", None) is None:
+            return
+        res = self._fts_result
+        self._fts_result = None
+        tm = getattr(self, "_fts_timer", None)
+        if tm is not None:
+            tm.stop()
+        self.b_fts_build.setEnabled(True)
+        if isinstance(res, tuple) and res[0] == "err":
+            self.fts_state.setText("构建失败：%s" % res[1])
+            applog.log("[全文索引] 构建失败 %s" % res[1])
+            return
+        applog.log("[全文索引] 构建完成：%s 行" % res[1])
+        self._fts_refresh_state(" ｜本次索引 %s 行" % "{:,}".format(res[1]))
+        if self.on_changed:
+            self.on_changed()
+
+    def _fts_drop(self):
+        st = db.fts_stats()
+        if not st["rows"]:
+            self._fts_refresh_state()
+            return
+        if QMessageBox.question(self, "确认", "删除全文索引？搜索会退回 LIKE（结果不变，只是慢）。"
+                               ) != QMessageBox.Yes:
+            return
+        db.drop_fts()
+        applog.log("[全文索引] 已删除")
+        self._fts_refresh_state()
+        if self.on_changed:
+            self.on_changed()
+
+    # ---------- v2.1.5：缩略图缓存 ----------
+    def _save_thumb_prefs(self, *_):
+        cb = getattr(self, "cb_thumb_q", None)
+        ck = getattr(self, "ck_thumb", None)
+        self.s.set_thumb(enabled=bool(ck.isChecked()) if ck is not None else True,
+                         quality=str(cb.currentData() or "中") if cb is not None else "中")
+        self._thumb_refresh_state()
+        if self.on_changed:
+            self.on_changed()          # 让主界面重置取图缓存（换档后旧图不该再被命中）
+
+    def _thumb_refresh_state(self):
+        lb = getattr(self, "thumb_state", None)
+        if lb is None:
+            return
+        try:
+            st = thumbs.stats()
+        except Exception as e:
+            lb.setText("缓存状态读取失败：%s" % e)
+            return
+        q = self.s.thumb.get("quality", "中")
+        if not st["files"]:
+            lb.setText("缓存目录：%s\n还没有生成任何缩略图（首次浏览影片时会按需自动生成）。"
+                       % (st["dir"] or "—"))
+            return
+        lb.setText("缓存目录：%s\n已缓存 %s 张 / %s ｜ 质量档：%s ｜ 上限：%d MB"
+                   % (st["dir"], "{:,}".format(st["files"]), thumbs.fmt_size(st["bytes"]),
+                      q, st["limit_mb"]))
+
+    def _thumb_open(self):
+        if not thumbs.open_folder():
+            applog.log("[缩略图缓存] 打开缓存目录失败")
+
+    def _thumb_clear(self):
+        st = thumbs.stats()
+        if not st["files"]:
+            self._thumb_refresh_state()
+            return
+        if QMessageBox.question(
+                self, "确认",
+                "删除全部 %s 张缩略图（%s）？\n"
+                "只删缩略图缓存，不动影片、不动海报原图。"
+                % ("{:,}".format(st["files"]), thumbs.fmt_size(st["bytes"]))) != QMessageBox.Yes:
+            return
+        n = thumbs.clear()
+        applog.log("[缩略图缓存] 清理 %d 个文件" % n)
+        self._thumb_refresh_state()
+        if self.on_changed:
+            self.on_changed()
+
+    def _thumb_start(self, rebuild=False):
+        th = getattr(self, "_thumb_th", None)
+        if th is not None and th.is_alive():
+            return
+        if rebuild and QMessageBox.question(
+                self, "确认",
+                "清空缓存并按当前质量档（%s）重新生成？\n"
+                "5 万部片子的海报大约要几分钟，期间可以正常使用软件。"
+                % self.s.thumb.get("quality", "中")) != QMessageBox.Yes:
+            return
+        # ★ 进度与取消都用「普通字段 + 轮询」而不是 Qt 信号跨线程：
+        #   本页会被 `_apply_settings()` 重建，挂在这里的 QThread 一旦被连带销毁，
+        #   Qt 会直接 abort 整个进程（v1.27.0 真机踩过）。Python 线程没人管，安全。
+        self._thumb_prog_data = {"done": 0, "total": 0, "made": 0, "skipped": 0}
+        self._thumb_result = None
+        self._thumb_cancel = False
+        for b in (self.b_thumb_build, self.b_thumb_manage,
+                  self.b_thumb_rebuild, self.b_thumb_clear):
+            b.setEnabled(False)
+        self.thumb_prog.show()
+        self.thumb_prog.setValue(0)
+
+        data = self._thumb_prog_data
+
+        def _prog(done, total, made, skipped):
+            data["done"], data["total"] = done, total
+            data["made"], data["skipped"] = made, skipped
+
+        def work():
+            try:
+                fn = thumbs.rebuild if rebuild else thumbs.warm
+                self._thumb_result = fn(progress=_prog,
+                                        cancel=lambda: self._thumb_cancel)
+            except Exception as e:
+                self._thumb_result = ("err", "%s: %s" % (type(e).__name__, e))
+
+        self._thumb_th = threading.Thread(target=work, daemon=True)
+        self._thumb_th.start()
+        if getattr(self, "_thumb_timer", None) is None:
+            self._thumb_timer = QTimer(self)
+            self._thumb_timer.setInterval(200)
+            self._thumb_timer.timeout.connect(self._thumb_poll)
+        self._thumb_timer.start()
+
+    def _thumb_poll(self):
+        data = getattr(self, "_thumb_prog_data", None) or {}
+        total = int(data.get("total") or 0)
+        done = int(data.get("done") or 0)
+        if total > 0:
+            self.thumb_prog.setMaximum(total)
+            self.thumb_prog.setValue(min(done, total))
+            self.thumb_prog.setFormat("%d / %d（新建 %d，跳过 %d）" % (
+                done, total, data.get("made", 0), data.get("skipped", 0)))
+        res = getattr(self, "_thumb_result", None)
+        if res is None:
+            return
+        tm = getattr(self, "_thumb_timer", None)
+        if tm is not None:
+            tm.stop()
+        for b in (self.b_thumb_build, self.b_thumb_manage,
+                  self.b_thumb_rebuild, self.b_thumb_clear):
+            b.setEnabled(True)
+        self.thumb_prog.hide()
+        self._thumb_result = None
+        if isinstance(res, tuple) and res and res[0] == "err":
+            self.thumb_state.setText("生成失败：%s" % res[1])
+            applog.log("[缩略图缓存] 生成失败 %s" % res[1])
+            return
+        made, skipped, total = res
+        applog.log("[缩略图缓存] 完成：新建 %d，跳过 %d，共 %d" % (made, skipped, total))
+        self._thumb_refresh_state()
+        self.thumb_state.setText(self.thumb_state.text() +
+                                 "\n本次：新建 %d 张，跳过 %d 张（共 %d 张海报）"
+                                 % (made, skipped, total))
 
     # ---------- 重复检测（v1.23.0，借鉴 NFO 画像矿工 nfo_profiler 的 dedupe 思路） ----------
     # ---------- 画像概览（v1.24.0 反馈 6） ----------
@@ -4535,7 +5024,7 @@ class SettingsDialog(QDialog):
             # v2.0.2（反馈 5）：列标题跟随高亮色（原写死 #66a9ff → 换主题不变色）
             lb.setObjectName("PanelTitleSm")
             g3v.addWidget(lb, 0, col)
-            body = self._bar_label()
+            body = RankBars()
             g3v.addWidget(body, 1, col)
             self.ins_lists[key] = body
 
@@ -4549,18 +5038,20 @@ class SettingsDialog(QDialog):
             # v2.0.2（反馈 5）：同上，跟随高亮色
             lb.setObjectName("PanelTitleSm")
             g4v.addWidget(lb, 0, col)
-            body = self._bar_label()
+            body = RankBars()
             g4v.addWidget(body, 1, col)
             self.ins_dist[key] = body
 
-        # v1.40.9（反馈「画像概览不用下滚轴」）：高频榜 + 分布 并排成一行，
-        # 原来单列各 ~310 高、上下堆叠占 ~632，并排后只占一行 ~310，
-        # 直接省掉一整块竖向高度，配合雷达收窄让全页能塞进一屏、不出现下滚轴。
-        low = QHBoxLayout()
-        low.setSpacing(12)
-        low.addWidget(g3)
-        low.addWidget(g4)
-        v.addLayout(low)
+        # v2.1.7（反馈 39-2 · 优化显示）：**不再并排**。
+        # v1.40.9 为了「整页塞进一屏」把两组并排，可两组各 5 列 → 每列只剩约 95px，
+        # 减掉计数列（「61,504」≈ 45px）和条形，留给名字的预算不足 30px ——
+        # 名字被裁成 1 个字 + …（用户截图里「标签」列全是「ヽ…」「ミ…」，
+        # 「年份」列全是「20…」）。这种「一屏塞下但读不出内容」的省法没有意义。
+        # 改成各占整行：每列约 210px，名字能显示 5~6 个汉字，计数与条形不再挤在一起。
+        # 代价是整页高约 +210px（画像概览本来就在 QScrollArea 里，且分析完成后
+        # `_refresh_frozen_height_soon` 会重算画布高，不会被裁）。
+        v.addWidget(g3)
+        v.addWidget(g4)
 
         g5 = QGroupBox("标签共现（老是一起出现的两个标签）")
         g5v = QVBoxLayout(g5)
@@ -4647,11 +5138,11 @@ class SettingsDialog(QDialog):
             f"累计时长：<b>{insight_mod.human_hours(ov['total_hours'])}</b><br>"
             f"文件总体积：<b>{insight_mod.human_size(ov['total_size'])}</b>")
         for key, body in self.ins_lists.items():
-            body.setText(self._bar_lines(data.get(key) or [], body,
-                                          show_bar=True, accent=self.s.accent()))
+            body.set_items(data.get(key) or [], accent=self.s.accent(),
+                           show_bar=True)
         for key, body in self.ins_dist.items():
-            body.setText(self._bar_lines((data.get("dist") or {}).get(key) or [],
-                                          body, accent=self.s.accent()))
+            body.set_items((data.get("dist") or {}).get(key) or [],
+                           accent=self.s.accent())
         # cooc 是 [( (tagA, tagB), 次数 )]，键为元组，不是三元组
         cooc = data.get("cooc") or []
         parts = []
@@ -4734,13 +5225,21 @@ class SettingsDialog(QDialog):
         cnt_txt = [f"{c:,}" for _n, c in items]
         cnt_px = max(adv(t) for t in cnt_txt) + 10      # 计数右对齐 + 左右留白
         blk = max(1, adv("█"))
-        free = max(48, col_w - cnt_px - 8)               # 标签 + 条形 共用
+        free = max(120, col_w - cnt_px - 8)              # 标签 + 条形 共用
         bar_cells = 0
         bar_px = 0
+        # v2.1.7（反馈 39-2）：**先保名字，再给条形**。
+        # 旧写法先按 `free*0.45` 定条形（上限 10 格），再用 `max(24, free-bar_px)`
+        # 兜名字 —— 列一窄，名字预算就掉到 24px，只够 1 个汉字 + …，
+        # 榜单等于只剩数字（用户截图：「ヽ…」「ミ…」「20…」）。现在名字固定拿
+        # 62%，条形用剩下的（最多 14 格，列宽富余时才变长）。
         if show_bar:
-            bar_cells = max(4, min(10, int(free * 0.45) // blk))
+            name_px = max(56, int(free * 0.62))
+            bar_cells = max(3, min(14, int((free - name_px) * 0.94) // blk))
             bar_px = adv("  ") + blk * bar_cells
-        name_px = max(24, free - bar_px)
+            name_px = max(56, free - bar_px)
+        else:
+            name_px = free
 
         def clip(s, budget):
             if adv(s) <= budget:
@@ -4767,9 +5266,10 @@ class SettingsDialog(QDialog):
             # CJK 回退下一个汉字占 2 格，按字符数补空格必然对不齐（探针实测）。
             gap = int(max(0, cnt_px - 10 - adv(ctext)) // sp)
             bar = ("  " + "█" * max(1, int(round(c / top * bar_cells)))) if bar_cells else ""
-            # 三段上色：名字 tan / 计数浅金 / 条形 accent（&nbsp; 保对齐）
+            # 三段上色：名字灰 / 计数亮灰（比名字亮一档，否则「名称、条数」糊成一片，
+            # 用户截图里「ヽ、1,852」就是分不清哪是名字哪是数）/ 条形 accent。
             line = ('<span style="color:#a1a1aa">%s</span>'
-                    '<span style="color:#a1a1aa">%s%s</span>'
+                    '<span style="color:#e4e4e7">%s%s</span>'
                     '<span style="color:%s">%s</span>') % (
                         htm(lab), "&nbsp;" * gap, htm(ctext), accent, htm(bar))
             lines.append(line)
@@ -4779,23 +5279,64 @@ class SettingsDialog(QDialog):
         return "<br>".join(lines)
 
     # ---------- 智能推荐（v1.24.0 反馈 8） ----------
+    def _divider_toggle(self, title, expanded=False):
+        """v2.1.7（反馈 39-4）：「———— 进阶设置 ▾ ————」这种带文字的横线。
+
+        返回 `(整行控件, 那颗按钮)` —— 调用方把按钮接上自己的展开/收起逻辑。
+
+        为什么是「横线 + QPushButton」而不是一条画出来的线配 QLabel：
+        它必须可点（展开/收起），QLabel 要响应点击得另装事件过滤器，而「过滤器没被
+        持有引用 → GC 后静默失效」这个坑本项目已经踩过（见侧栏外链注释）。
+        QPushButton 天生可点、能被 QSS 选中、能放进任意布局。
+
+        ⚠ 两条硬约束：
+          · 横线是 `QFrame` + `WA_StyledBackground` —— 普通 QWidget 不绘制 QSS 背景；
+          · 按钮的 `padding` 必须在 QSS 里显式覆盖（全局 `QPushButton` 是 `7px 14px`，
+            不覆盖这条细线会被撑成一个 30px 高的色块）。
+        """
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 12, 0, 2)
+        h.setSpacing(10)
+        lines = []
+        for _ in range(2):
+            ln = QFrame()
+            ln.setObjectName("HairLine")
+            ln.setFixedHeight(1)
+            ln.setAttribute(Qt.WA_StyledBackground, True)
+            ln.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            lines.append(ln)
+        # ⚠ 箭头必须用 **U+25B2 / U+25BC（▲▼）**，不能用 U+25B8 / U+25BE（▸▾）：
+        # 后者不在中文字体（msyh）与按钮默认字体的字形表里，离屏渲染实测是**豆腐块**。
+        btn = QPushButton(("%s  ▲" if expanded else "%s  ▼") % title)
+        btn.setObjectName("SectionToggle")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setToolTip("展开 / 收起进阶设置")
+        # ★ v2.1.8：整行**纵向必须 Fixed**。普通 QWidget 的默认竖向策略是
+        #   `Preferred`，页面里一旦没有别的可伸缩项（折叠体被隐藏时正是这样），
+        #   QVBoxLayout 就把全部余量灌进这一行 —— 实测「演员刮削」折叠态下这行
+        #   被撑到 **1219px**，分割线顶在上面、下面一大片死黑，画布高度也跟着虚高。
+        w.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        h.addWidget(lines[0], 1)
+        h.addWidget(btn, 0)
+        h.addWidget(lines[1], 1)
+        return w, btn
+
     def _build_smart(self):
         page = QWidget()
         v = QVBoxLayout(page)
         v.setContentsMargins(18, 16, 18, 16)
         v.setSpacing(14)
 
+        # ★ v2.1.7（反馈 39-4）：**首屏只留「用哪种算法」一件事**。
+        # 此前这一页从上到下依次铺开：三行算法说明 + 两个单选 + AI 状态 + 检测按钮 +
+        # 引擎位置说明 + 推荐范围与偏好（两行数字 + 5 个勾选 + 翻译说明）+ 算法增强
+        # （6 个勾选 + 时间衰减 + 离线评估）+ 向量编辑，整页 1400+ 高、一屏装不下，
+        # 而用户来这一页最常做的其实只有第一件事 —— 选普通还是 AI。
+        # 现在：顶部只有两个单选 + 一行说明；其余全部收进下面「进阶设置」分割线里，
+        # 默认收起，需要调参的人展开一次（展开状态记进配置，下次打开还开着）。
         g1 = QGroupBox("推荐算法")
         g1v = QVBoxLayout(g1)
-        hint = QLabel(rich(
-            "「智能推荐」导航页按 **我的收藏的影片（标签 / 片商 / 系列）** 与 "
-            "**演员库 / 导演库里收藏的演员与导演** 来推荐。\n"
-            "· 普通智能算法：偏好向量 × IDF 加权余弦相似度 + MMR 去重；\n"
-            "· AI 智能算法：在普通算法之上叠加**本地离线 AI** —— 内置标签共现联想；"
-            "若本机有 Ollama（127.0.0.1:11434）则再让本地模型做语义扩词，全程不出网。"))
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color:#a1a1aa;font-size:11px;")
-        g1v.addWidget(hint)
 
         self.rb_normal = QRadioButton("普通智能算法（向量相似度 + 去重）")
         self.rb_ai = QRadioButton("AI 智能算法（本地离线 AI 辅助）")
@@ -4806,27 +5347,35 @@ class SettingsDialog(QDialog):
         g1v.addWidget(self.rb_normal)
         g1v.addWidget(self.rb_ai)
 
-        self.ai_state = QLabel("—")
-        self.ai_state.setWordWrap(True)
-        self.ai_state.setStyleSheet("color:#71717a;font-size:11px;")
-        g1v.addWidget(self.ai_state)
-        # v1.24.1（反馈 2）：按钮留引用 —— 检测期间要置灰并改文案，让「点了有反应」看得见
-        self.ai_test = QPushButton("检测本地 AI 引擎")
-        self.ai_test.setObjectName("Ghost")
-        self.ai_test.setToolTip(f"探测 {rec_mod.OLLAMA_HOST} 上是否有可用的 Ollama（纯本地）")
-        self.ai_test.clicked.connect(self._refresh_ai_state)
-        g1v.addWidget(self.ai_test, alignment=Qt.AlignLeft)
-
-        # v1.35.0（需求 1）：调用哪个模型、怎样自动拉起 Ollama，统一挪到
-        # 「基础工具 → 引擎设置」页 —— 这里只留「选哪个算法 + 本地引擎是否可用」，
-        # 跟「重复检测 / 演员检测 / 图像检测」的检测方式分组保持一致。
-        g1_note = QLabel(rich(
-            "AI 智能算法要用到的**本地模型**与**自动拉起 Ollama** 的开关，"
-            "都放在左侧「基础工具 → <b>引擎设置</b>」页里统一管理。"))
-        g1_note.setWordWrap(True)
-        g1_note.setStyleSheet("color:#a1a1aa;font-size:11px;")
-        g1v.addWidget(g1_note)
+        g1_short = QLabel(rich(
+            "两者都用**收藏影片的标签 / 片商 / 系列**与**收藏的演员 / 导演**建画像；"
+            "AI 算法在此之上叠加本地离线模型做语义扩词，全程不出网。"))
+        g1_short.setWordWrap(True)
+        g1_short.setStyleSheet("color:#a1a1aa;font-size:11px;")
+        g1v.addWidget(g1_short)
         v.addWidget(g1)
+
+        # ---------- 进阶设置：分割线 + 可折叠内容区 ----------
+        _adv_open = bool(self.s.recommend.get("advanced_open", False))
+        head, self.b_adv = self._divider_toggle("进阶设置", _adv_open)
+        v.addWidget(head)
+        adv = QWidget(self)          # ⚠ 带 parent（v2.1.8）：下面会 setVisible(_adv_open)
+        advv = QVBoxLayout(adv)
+        advv.setContentsMargins(0, 0, 0, 0)
+        advv.setSpacing(14)
+        adv.setVisible(_adv_open)
+        self._adv_body = adv
+
+        def _toggle_adv(_checked=False, _state={"open": _adv_open}):
+            # ⚠ 不能用 `adv.isVisible()` 判断当前状态：页面还没显示时它对任何控件
+            # 都返回 False，`_build_smart()` 期间调一次就会「反着翻」。
+            _state["open"] = not _state["open"]
+            adv.setVisible(_state["open"])
+            self.b_adv.setText(("进阶设置  ▲" if _state["open"] else "进阶设置  ▼"))
+            self.s.set_recommend(advanced_open=_state["open"])
+
+        self.b_adv.clicked.connect(_toggle_adv)
+        v.addWidget(adv)
 
         g2 = QGroupBox("推荐范围与偏好")
         g2v = QVBoxLayout(g2)
@@ -4912,7 +5461,90 @@ class SettingsDialog(QDialog):
         g2_hint.setWordWrap(True)
         g2_hint.setStyleSheet("color:#a1a1aa;font-size:11px;")
         g2v.addWidget(g2_hint)
-        v.addWidget(g2)
+        advv.addWidget(g2)
+
+        # ---------------- v2.1.5：算法增强（六项，全部可关） ----------------
+        ga = QGroupBox("算法增强（v2.1.5）")
+        gav = QVBoxLayout(ga)
+        ga_hint = QLabel(rich(
+            "这六项都是为了解决「推荐越用越窄、一屏全是同一系列」的老问题，"
+            "**全部可以单独关掉**，关掉就退回上一版的算法。\n"
+            "默认值是按真机 5 万片实测调的：结构去重收益最明显（同系列扎堆从 3 部降到 1 部），"
+            "其余几项偏稳健取向 —— 只动排序、不改推荐范围。"))
+        ga_hint.setWordWrap(True)
+        ga_hint.setStyleSheet("color:#a1a1aa;font-size:11px;")
+        gav.addWidget(ga_hint)
+
+        self.ck_struct = QCheckBox("多粒度结构去重（同系列 / 同演员，不再连推好几部）")
+        self.ck_struct.setToolTip(
+            "MMR 的「重复」不再只看标签向量，还看两条结构信号：\n"
+            "· 同一番号前缀（同系列第 2 部、第 3 部…）\n"
+            "· 同一批演员（≥2 位共同演员优先压下去）")
+        self.ck_expo = QCheckBox("曝光去偏（最近几轮推过的作品自动让位）")
+        self.ck_expo.setToolTip(
+            "按「出现在最近 20 轮推荐历史里的次数」折减分数：\n"
+            "推过 1 轮 ×0.89、3 轮 ×0.74、8 轮 ×0.51。连推很多轮仍然会留在池子里（是让位不是封杀）。")
+        self.ck_conf = QCheckBox("演员置信度（只收藏过 1 部的演员权重打折）")
+        self.ck_conf.setToolTip(
+            "只收藏过 1 部作品的演员 → ×0.75；2 部 → ×0.87；满 3 部不再打折。\n"
+            "避免「误点收藏一位冷门演员」把整个画像带偏。")
+        self.ck_qual = QCheckBox("质量先验（评分接近时高分作品优先）")
+        self.ck_qual.setToolTip(
+            "按片商评分（0~5）与用户评分（0~10）做**乘性**微调（±15% / ±10%）。\n"
+            "只在相似度接近时起作用；相似度差得多时仍然是相似度说了算。")
+        self.ck_cf = QCheckBox("协同项（本机播放热度，默认关）")
+        self.ck_cf.setToolTip(
+            "把「本机播放次数」折成演员 / 导演的热度，给对应作品轻微加权。\n"
+            "实测（6374 部有播放记录）收益不稳定 —— 播过的演员本来就和你收藏的重合，\n"
+            "所以默认关闭；想试可以打开。")
+        for ck, key, dflt in ((self.ck_struct, "struct_dedup", True),
+                              (self.ck_expo, "exposure_debias", True),
+                              (self.ck_conf, "actor_confidence", True),
+                              (self.ck_qual, "quality_prior", True),
+                              (self.ck_cf, "cf_weight", False)):
+            if key == "cf_weight":
+                ck.setChecked(float(self.s.recommend.get(key, 0) or 0) > 0)
+            else:
+                ck.setChecked(bool(self.s.recommend.get(key, dflt)))
+            ck.toggled.connect(self._save_smart_prefs)
+            gav.addWidget(ck)
+
+        # 时间衰减：用下拉而不是滑块 —— 180 天的语义比「0.73」直观得多
+        rowh = QHBoxLayout()
+        rowh.setSpacing(8)
+        rowh.addWidget(QLabel("画像时间衰减"))
+        self.cb_half = QComboBox()
+        for label, val in (("关闭（所有收藏等权）", 0), ("90 天半衰期", 90),
+                           ("180 天半衰期（推荐）", 180), ("365 天半衰期", 365),
+                           ("730 天半衰期", 730)):
+            self.cb_half.addItem(label, val)
+        _half = int(self.s.recommend.get("profile_half_life", 180) or 0)
+        _i = self.cb_half.findData(_half)
+        self.cb_half.setCurrentIndex(_i if _i >= 0 else 2)
+        self.cb_half.setToolTip(
+            "越新的收藏权重越高（半衰期 = 权重掉到一半所需的时间，最低保留 25%）。\n"
+            "「收藏时间」从本版起在点星标时记录；历史收藏用入库时间兜底。")
+        self.cb_half.currentIndexChanged.connect(self._save_smart_prefs)
+        rowh.addWidget(self.cb_half)
+        rowh.addStretch(1)
+        gav.addLayout(rowh)
+
+        self.lb_eval = QLabel("离线评估：还没跑过")
+        self.lb_eval.setWordWrap(True)
+        self.lb_eval.setStyleSheet("color:#71717a;font-size:11px;")
+        gav.addWidget(self.lb_eval)
+        row_e = QHBoxLayout()
+        self.b_eval = QPushButton("离线评估（留出最近 200 部收藏）")
+        self.b_eval.setObjectName("Ghost")
+        self.b_eval.setToolTip(
+            "把最近收藏的 200 部从画像里挖掉，看推荐能不能把它们找回来，\n"
+            "同时给出「六项全关」的基线 —— 两个数字的差就是这批改动的净收益。\n"
+            "约 3 秒，只读索引，不改任何数据。")
+        self.b_eval.clicked.connect(self._run_offline_eval)
+        row_e.addWidget(self.b_eval, alignment=Qt.AlignLeft)
+        row_e.addStretch(1)
+        gav.addLayout(row_e)
+        advv.addWidget(ga)
 
         g3 = QGroupBox("向量编辑")
         g3v = QVBoxLayout(g3)
@@ -4935,7 +5567,43 @@ class SettingsDialog(QDialog):
         row3.addWidget(b_clr)
         row3.addStretch(1)
         g3v.addLayout(row3)
-        v.addWidget(g3)
+        advv.addWidget(g3)
+
+        # ---- 算法细节与本机 AI 引擎 ----
+        # v2.1.7（反馈 39-4）：原来是「推荐算法」组的前三行说明 + 状态 + 检测按钮，
+        # 现在收进进阶区的最后一组 —— 首屏只留单选，诊断信息留给真的想看的人。
+        g_ai = QGroupBox("算法细节与本机 AI 引擎")
+        g_aiv = QVBoxLayout(g_ai)
+        hint = QLabel(rich(
+            "· 普通智能算法：偏好向量 × IDF 加权余弦相似度 + MMR 去重；\n"
+            "· AI 智能算法：在普通算法之上叠加**本地离线 AI** —— 内置标签共现联想；"
+            "若本机有 Ollama（%s）则再让本地模型做语义扩词，全程不出网。"
+            % rec_mod.OLLAMA_HOST))
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#a1a1aa;font-size:11px;")
+        g_aiv.addWidget(hint)
+
+        self.ai_state = QLabel("—")
+        self.ai_state.setWordWrap(True)
+        self.ai_state.setStyleSheet("color:#71717a;font-size:11px;")
+        g_aiv.addWidget(self.ai_state)
+        # v1.24.1（反馈 2）：按钮留引用 —— 检测期间要置灰并改文案，让「点了有反应」看得见
+        self.ai_test = QPushButton("检测本地 AI 引擎")
+        self.ai_test.setObjectName("Ghost")
+        self.ai_test.setToolTip(f"探测 {rec_mod.OLLAMA_HOST} 上是否有可用的 Ollama（纯本地）")
+        self.ai_test.clicked.connect(self._refresh_ai_state)
+        g_aiv.addWidget(self.ai_test, alignment=Qt.AlignLeft)
+
+        # v1.35.0（需求 1）：调用哪个模型、怎样自动拉起 Ollama，统一挪到
+        # 「基础工具 → 引擎设置」页 —— 这里只留「选哪个算法 + 本地引擎是否可用」，
+        # 跟「重复检测 / 演员检测 / 图像检测」的检测方式分组保持一致。
+        g1_note = QLabel(rich(
+            "AI 智能算法要用到的**本地模型**与**自动拉起 Ollama** 的开关，"
+            "都放在左侧「基础工具 → 引擎设置」页里统一管理。"))
+        g1_note.setWordWrap(True)
+        g1_note.setStyleSheet("color:#a1a1aa;font-size:11px;")
+        g_aiv.addWidget(g1_note)
+        advv.addWidget(g_ai)
 
         v.addStretch(1)
         QTimer.singleShot(0, self._refresh_ai_state)
@@ -5212,8 +5880,64 @@ class SettingsDialog(QDialog):
         ck_ja = getattr(self, "ck_guide_ja", None)
         if ck_ja is not None:
             kw["guide_ja_translate"] = bool(ck_ja.isChecked())
+        # v2.1.5：算法增强六项（同样 getattr 兜底）
+        for attr, key in (("ck_struct", "struct_dedup"), ("ck_expo", "exposure_debias"),
+                          ("ck_conf", "actor_confidence"), ("ck_qual", "quality_prior")):
+            ck = getattr(self, attr, None)
+            if ck is not None:
+                kw[key] = bool(ck.isChecked())
+        ck_cf = getattr(self, "ck_cf", None)
+        if ck_cf is not None:
+            kw["cf_weight"] = 0.15 if ck_cf.isChecked() else 0.0
+        cb = getattr(self, "cb_half", None)
+        if cb is not None:
+            try:
+                kw["profile_half_life"] = int(cb.currentData() or 0)
+            except (TypeError, ValueError):
+                kw["profile_half_life"] = 180
         self.s.set_recommend(**kw)
         self._refresh_hist_label()
+
+    def _run_offline_eval(self):
+        """离线评估（v2.1.5）：留出最近收藏，算 recall / nDCG 与基线差值。
+
+        真机实测约 3 秒（两遍打分：新版 + 六项全关），所以按钮先置灰、跑完恢复。
+        """
+        lb = getattr(self, "lb_eval", None)
+        btn = getattr(self, "b_eval", None)
+        if lb is None:
+            return
+        lb.setText("正在评估…（约 3 秒）")
+        if btn is not None:
+            btn.setEnabled(False)
+            btn.repaint()
+
+        def work():
+            try:
+                eng = rec_mod.Recommender(self.s)
+                return eng.evaluate(holdout=200, k=20)
+            except Exception as e:      # 评估失败绝不能弹框打断用户
+                return {"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}
+
+        try:
+            ev = work()                  # 同步跑：约 3 秒，期间界面停在"正在评估"
+        finally:
+            if btn is not None:
+                btn.setEnabled(True)
+        if not ev.get("ok"):
+            lb.setText("离线评估失败：%s" % ev.get("msg"))
+            return
+        if "base_recall" not in ev:
+            lb.setText("recall@%d = %.3f ｜ nDCG@%d = %.3f"
+                       % (ev["k"], ev["recall"], ev["k"], ev["ndcg"]))
+            return
+        lb.setText(
+            "留出 %d 部（候选 %s 部）：recall@%d %.3f → %.3f，nDCG %.3f → %.3f"
+            "（“→”右边 = 本版六项，左边 = 六项全关；命中 %d → %d）"
+            % (ev["holdout"], "{:,}".format(ev["pool"]), ev["k"],
+               ev["base_recall"], ev["recall"], ev["base_ndcg"], ev["ndcg"],
+               ev["base_hits"], ev["hits"]))
+        applog.log("[离线评估] %r" % (ev,))
 
     # ---------- v1.35.0（需求 1）：模型选择已移至「引擎设置」页（_build_aiengine） ----------
 
@@ -6063,7 +6787,7 @@ class SettingsDialog(QDialog):
         # 原来这两个动作同步跑在 GUI 线程、全程不泵消息，一次导入实测 7.09s，
         # Windows 5 秒就判「未响应」，用户既看不到进度也不知道成功了几条。
         # 现在进度行独立成一条（不定长 → 定量），并显示**当前阶段 + 已完成条数**。
-        prow = QWidget()
+        prow = QWidget(self)         # ⚠ 带 parent（v2.1.8）：下面会 setVisible(False)
         prl = QHBoxLayout(prow)
         prl.setContentsMargins(0, 0, 0, 0)
         prl.setSpacing(8)
@@ -6940,6 +7664,28 @@ class SettingsDialog(QDialog):
          self.rb_to_lib if sc == "library" else self.rb_to_file).setChecked(True)
         v.addWidget(g1)
 
+        # ★ v2.1.8（反馈 3）：与「智能推荐」同构 —— 「优化方式」整组收进进阶设置，
+        #   平时折叠。这一页最常做的是「选范围 → 扫描预览 → 执行写入」，
+        #   算法开关 / 翻译 / 覆盖 / 备份这些属于一次性调参。
+        _to_adv_open = bool(to.get("advanced_open", False))
+        to_head, self.to_adv_btn = self._divider_toggle("进阶设置", _to_adv_open)
+        _to_adv = QWidget(self)
+        _to_advv = QVBoxLayout(_to_adv)
+        _to_advv.setContentsMargins(0, 0, 0, 0)
+        _to_advv.setSpacing(14)
+        _to_adv.setVisible(_to_adv_open)
+        self._to_adv_body = _to_adv
+
+        def _toggle_to_adv(_checked=False, _state={"open": _to_adv_open}):
+            # ⚠ 同 `_build_smart()`：不能用 isVisible() 判断（页面没显示时恒 False）
+            _state["open"] = not _state["open"]
+            _to_adv.setVisible(_state["open"])
+            self.to_adv_btn.setText("进阶设置  ▲" if _state["open"] else "进阶设置  ▼")
+            self.s.set_tagopt(advanced_open=_state["open"])
+            self._refresh_frozen_height(page)
+
+        self.to_adv_btn.clicked.connect(_toggle_to_adv)
+
         # ---------- 优化方式 ----------
         g2 = QGroupBox("优化方式")
         g2v = QVBoxLayout(g2)
@@ -6974,7 +7720,7 @@ class SettingsDialog(QDialog):
                               (self.ck_to_bak, "backup", True)):
             ck.setChecked(bool(to.get(key, dflt)))
             g2v.addWidget(ck)
-        v.addWidget(g2)
+        _to_advv.addWidget(g2)      # v2.1.8：落进进阶设置折叠体
 
         # ---------- 预览与执行 ----------
         g3 = QGroupBox("预览与执行（先预览，确认后才写盘）")
@@ -7048,6 +7794,11 @@ class SettingsDialog(QDialog):
             hh.setSectionResizeMode(_i, QHeaderView.ResizeToContents)
         g3v.addWidget(self.to_table, 1)
         v.addWidget(g3)
+        # v2.1.9（反馈 1）：与「演员刮削」同构 —— 先给「预览与执行」，进阶设置放它下面。
+        #   这一页的使用动线是「选范围 → 扫描预览 → 执行写入」，算法 / 翻译 / 覆盖 /
+        #   备份属于一次性调参，收在下方的折叠区里更不碍事。
+        v.addWidget(to_head)
+        v.addWidget(_to_adv)
 
         v.addStretch(1)
         self._to_plans = []

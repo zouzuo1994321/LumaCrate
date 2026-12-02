@@ -53,6 +53,11 @@ def find_local_images(folder: str, base: str = None):
     """在 folder 中查找本地海报 / 背景图。返回 (poster, fanart)，可能为 None。
 
     优先级：与视频同名的图(如 影片名.jpg / 影片名-poster.jpg) > 通用名(poster.jpg/fanart.jpg)。
+
+    ⚠ v2.1.0：**扫描器不再调这个函数**（它每个候选都是一次 `os.path.exists`，
+    在网络盘上要 11~28 次往返）。扫描时改用 `pick_local_images()`，在已经枚举好的
+    文件名集合里查，零往返。这里保留给 `rescan_one()` / 单点刷新这类「手上没有枚举结果」
+    的调用点。
     """
     poster = None
     fanart = None
@@ -90,6 +95,56 @@ def find_local_images(folder: str, base: str = None):
             p = os.path.join(folder, n)
             if os.path.exists(p):
                 fanart = p
+                break
+    return poster, fanart
+
+
+def pick_local_images(names_lower, folder: str, base: str = None):
+    """v2.1.0：在**已经枚举好的**文件名集合里挑海报 / 背景，**零系统调用**。
+
+    `names_lower` 是 `{小写文件名: 原文件名}` 的映射（扫描器目录枚举时顺手建的）。
+    候选顺序与 `find_local_images()` **逐条一致**，只是把 `os.path.exists(p)` 换成
+    `名字 in names_lower` —— 在网络盘上一次目录枚举就已经把名字全带回来了，
+    再逐个 exists 等于把同一份数据重复买 11~28 次。
+
+    `names_lower` 为 None 时（调用方手上没有枚举结果）**退回** `find_local_images()`。
+    """
+    if names_lower is None:
+        return find_local_images(folder, base)
+    poster = None
+    fanart = None
+
+    def hit(name):
+        return name.lower() in names_lower
+
+    if base:
+        stem = os.path.splitext(os.path.basename(base))[0]
+        cands = [
+            (stem + ".jpg", "poster"), (stem + ".png", "poster"),
+            (stem + "-poster.jpg", "poster"), (stem + "-poster.png", "poster"),
+            (stem + "-thumb.jpg", "poster"), (stem + "-thumb.png", "poster"),
+            (stem + ".poster.jpg", "poster"),
+            (stem + "-fanart.jpg", "fanart"), (stem + "-fanart.png", "fanart"),
+            (stem + "-backdrop.jpg", "fanart"), (stem + ".fanart.jpg", "fanart"),
+        ]
+        for fn, kind in cands:
+            if not hit(fn):
+                continue
+            p = os.path.join(folder, fn)
+            if kind == "fanart" and not fanart:
+                fanart = p
+            elif kind == "poster" and not poster:
+                poster = p
+
+    if not poster:
+        for n in _POSTER_NAMES:
+            if hit(n):
+                poster = os.path.join(folder, n)
+                break
+    if not fanart:
+        for n in _FANART_NAMES:
+            if hit(n):
+                fanart = os.path.join(folder, n)
                 break
     return poster, fanart
 
@@ -146,9 +201,14 @@ def human_size(num) -> str:
     return f"{num:.2f} TB"
 
 
-def file_added_date(path: str) -> str:
+def file_added_date(path: str, mtime=None) -> str:
+    """取「加入日期」（= 文件 mtime 的日期部分）。
+
+    v2.1.0：可以传入已经拿到的 `mtime`。扫描器在目录枚举时已经带着 mtime 了，
+    再 `getmtime(path)` 等于在网络盘上多付一次往返（实测 3~26ms，首次触达 150ms+）。
+    """
     try:
-        ts = os.path.getmtime(path)
+        ts = os.path.getmtime(path) if mtime is None else float(mtime)
         return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
     except Exception:
         return datetime.now().strftime("%Y-%m-%d")

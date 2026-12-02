@@ -76,8 +76,158 @@ def _lib_value(root: str, library_name: Optional[str]) -> str:
     return library_name or root
 
 
+# ---------------------------------------------------------------------------
+# v2.1.0（路线 A）：一次枚举吃干榨净
+# ---------------------------------------------------------------------------
+# 背景（真机实测，库在 SMB 网络盘上）：
+#   · `os.scandir(目录)`            一次往返 ≈ 41 ms，**把目录里所有文件的 size+mtime 都带回来**
+#   · `os.path.getsize/getmtime(单文件)` 每次都是一次新的往返 ≈ 3~26 ms（首次触达 150 ms+）
+#   · 旧实现用 `os.walk` 只拿文件名，把 DirEntry 连同元数据一起丢掉；随后
+#     `_find_video` / `_finalize_movie` / `file_added_date` 又对同一个文件 stat 了 **4 次**，
+#     一条「没变」的片子因此白付 80~320 ms。
+# 现在的做法：自己递归 scandir，**保留 DirEntry**，把 `(size, mtime)` 顺着调用链传下去。
+# 结果：扫描过程中 `os.stat` / `getsize` / `getmtime` / `exists` 调用次数 **归零**。
+class _Node:
+    """一个目录的枚举结果。`files` 里存的是 `DirEntry`，元数据按需取且只取一次。"""
+
+    __slots__ = ("path", "files", "dirs", "walkable", "by_lower", "_st")
+
+    def __init__(self, path: str, entries: list):
+        self.path = path
+        self.files = {}          # 原文件名 -> DirEntry
+        self.by_lower = {}       # 小写文件名 -> DirEntry（大小写不敏感查找用）
+        self.dirs = []           # 子目录名（**可被消费方 clear() 剪枝**）
+        self.walkable = []       # 真正要下钻的子目录名（不含联接点，与 os.walk 默认一致）
+        self._st = {}
+        for e in entries:
+            try:
+                is_dir = e.is_dir()          # 跟随联接点判类型，与 os.walk 一致
+            except OSError:
+                is_dir = False
+            if is_dir:
+                self.dirs.append(e.name)
+                try:
+                    link = e.is_symlink()
+                except OSError:
+                    link = False
+                if not link:                 # os.walk 默认不跟联接点
+                    self.walkable.append(e.name)
+            else:
+                self.files[e.name] = e
+                self.by_lower[e.name.lower()] = e
+
+    def stat_of(self, name):
+        """返回 `(size, mtime)`；拿不到（权限/已删除）返回 None。结果按名字缓存。"""
+        if name in self._st:
+            return self._st[name]
+        e = self.files.get(name)
+        if e is None:
+            self._st[name] = None
+            return None
+        try:
+            st = e.stat()
+        except OSError:
+            self._st[name] = None
+            return None
+        val = (st.st_size, st.st_mtime)
+        self._st[name] = val
+        return val
+
+    def lower_names(self):
+        """给 `mm.pick_local_images()` 用的 `{小写名: 原名}` 映射。"""
+        return self.by_lower
+
+    def prune(self):
+        """整棵子树不再下钻。
+
+        ⚠ 必须清 `walkable` —— `_iter_nodes` 入栈的是它，不是 `dirs`。
+        只清 `dirs` 会静默无效（子树照样被走一遍，只是没人消费）。
+        """
+        self.dirs.clear()
+        self.walkable.clear()
+
+    def prune_walk(self):
+        """保留 `dirs`（`_do_tvshow` 还要靠它找季目录），但不让 `_iter_nodes` 继续下钻。"""
+        self.walkable.clear()
+
+
+def _make_node(path: str):
+    """枚举单个目录成 `_Node`；打不开（权限/已删除）返回 None。"""
+    try:
+        with os.scandir(path) as it:
+            return _Node(path, list(it))
+    except OSError:
+        return None
+
+
+def _iter_nodes(root: str):
+    """深度优先枚举目录，yield `(node, parent_lower_names)`。
+
+    与 `os.walk(root)` 的差别只有两点，都是刻意的：
+      ① 每个目录**只枚举一次**，`DirEntry` 留在 `node` 里给下游用；
+      ② 剪枝由消费方做 —— 拿到 node 之后 `node.dirs.clear()` 即「整棵子树不再下钻」，
+         正好对应旧实现里 `_under(dirpath, nfo_dirs)` 那句判断（但不用再走进去才发现）。
+
+    `parent_lower_names` 是**父目录**的文件名映射，给裸视频找上层海报用
+    （旧的 `find_local_images_near` 会向上找一层，那又是一次 `listdir`）。
+    """
+    stack = [(root, None)]
+    while stack:
+        d, pnames = stack.pop()
+        node = _make_node(d)
+        if node is None:
+            continue                     # 权限不足 / 路径消失：跳过，不中断整库扫描
+        yield node, pnames               # ← 消费方可以在这里 node.prune()
+        for name in reversed(node.walkable):
+            stack.append((os.path.join(d, name), node.by_lower))
+
+
+def _pick_video(node, folder: str, base_name: Optional[str] = None):
+    """从已枚举条目里挑视频，返回 `(路径, size, mtime)`；没有则 `(None, None, None)`。
+
+    语义与 `_find_video()` 完全一致（给了 base_name 就优先同名，否则取体积最大的），
+    区别只是**不再枚举目录、也不再单独 stat** —— 数据都在 `node` 里。
+    `node is None` 时（单点刷新这类手上没有枚举结果的调用）退回 `_find_video()`。
+    """
+    if node is None:
+        v = _find_video(folder, base_name)
+        if not v:
+            return None, None, None
+        try:
+            return v, os.path.getsize(v), os.path.getmtime(v)
+        except OSError:
+            return v, None, None
+    want = None
+    if base_name:
+        want = os.path.splitext(os.path.basename(base_name))[0].lower()
+    best = None
+    best_st = None
+    best_size = -1
+    for low, e in node.by_lower.items():
+        if not low.endswith(VIDEO_EXTS):
+            continue
+        if want is not None and os.path.splitext(low)[0] == want:
+            st = node.stat_of(e.name)
+            return (os.path.join(node.path, e.name),
+                    st[0] if st else None, st[1] if st else None)
+        st = node.stat_of(e.name)
+        if st is None:
+            continue
+        if st[0] > best_size:
+            best_size, best, best_st = st[0], os.path.join(node.path, e.name), st
+    if best is None:
+        return None, None, None
+    return best, best_st[0], best_st[1]
+
+
+
 def _under(path: str, dirs: set) -> bool:
-    """path 是否等于 dirs 中某个目录，或位于其子树内。"""
+    """path 是否等于 dirs 中某个目录，或位于其子树内。
+
+    ⚠ v2.1.0 起扫描器**不再用它**：旧实现靠它判断「这个目录是不是已处理过的 nfo 目录」，
+    但那要**先走进去**才知道，白跑一整批目录。现在改成枚举到 nfo 目录就 `node.prune()`，
+    根本不下钻。保留此函数是因为外部脚本/历史探针可能仍在引用。
+    """
     return any(path == d or path.startswith(d + os.sep) for d in dirs)
 
 
@@ -186,66 +336,87 @@ def scan_library(root: str, progress: Callable[[str], None] = None,
 
 def _scan_root(root: str, progress: Callable[[str], None] = None,
                library_name: Optional[str] = None, mode: str = "overwrite") -> dict:
-    """真正的扫描实现（一进一出由 scan_library 负责装上/卸下进度上下文）。"""
+    """真正的扫描实现（一进一出由 scan_library 负责装上/卸下进度上下文）。
+
+    v2.1.0（路线 A）：**一遍枚举**完成旧版「两遍 os.walk」的全部工作 ——
+    旧版第一遍处理含 nfo 的目录、第二遍索引裸视频，两遍都要把整棵树走一次；
+    现在一个目录只看一次，含 nfo 的目录处理完就 `prune()` 剪掉子树
+    （等价于旧版 `_under(dirpath, nfo_dirs)` 的效果，但根本不用走进去）。
+    """
     root = os.path.abspath(root)
     counts = {"movie": 0, "tvshow": 0, "episode": 0}
-    nfo_dirs = set()
+    seen = set()          # 这一遍真见到的视频路径（给 group_cd_sets 判「还在不在」，省 4.9 万次 exists）
+    visited = set()       # 这一遍真走进去的目录（同上：走过了却没见到 = 真没了）
 
-    # 第一遍：处理含 nfo 的文件夹（电影 / 剧集 / 同名单项 nfo）
-    for dirpath, dirnames, filenames in os.walk(root):
-        lower = {f.lower(): f for f in filenames}
+    for node, pnames in _iter_nodes(root):
+        folder = node.path
+        lower = node.by_lower
+        visited.add(folder)
+        vids = [e.name for e in node.files.values()
+                if e.name.lower().endswith(VIDEO_EXTS)]
+        for v in vids:
+            seen.add(os.path.join(folder, v))
+
+        # ① movie.nfo：整目录当一部电影
         if "movie.nfo" in lower:
-            nfo_dirs.add(dirpath)
-            _do_movie(dirpath, root, counts, progress, library_name, mode)
+            node.prune()                           # 子树不再下钻（旧版靠 nfo_dirs 跳过）
+            _do_movie(folder, root, counts, progress, library_name, mode, node, pnames)
             continue
+
+        # ② tvshow.nfo：剧集，季目录由 _do_tvshow 自己处理
         if "tvshow.nfo" in lower:
-            nfo_dirs.add(dirpath)
-            _do_tvshow(dirpath, root, counts, progress, library_name, mode, nfo_dirs)
+            node.prune_walk()                      # 保留 dirs 给 _do_tvshow 找季目录
+            _do_tvshow(folder, root, counts, progress, library_name, mode, node,
+                       seen, visited)
             continue
-        if _under(dirpath, nfo_dirs):
-            continue
-        # 同名 nfo / 文件夹名 nfo（tinyMediaManager 单项刮削）
-        vids = [f for f in filenames if f.lower().endswith(VIDEO_EXTS)]
+
+        # ③ 同名 nfo / 文件夹名 nfo（tinyMediaManager 单项刮削）
+        hit = None
         if vids:
-            folder_nfo = lower.get(os.path.basename(dirpath).lower() + ".nfo")
+            folder_nfo = lower.get(os.path.basename(folder).lower() + ".nfo")
             for v in vids:
                 stem = os.path.splitext(v)[0].lower()
-                nf = lower.get(stem + ".nfo") or folder_nfo
+                nf = lower.get(stem + ".nfo")
+                nf = nf.name if nf is not None else (
+                    folder_nfo.name if folder_nfo is not None else None)
                 if nf is None:
                     # 选集基名 nfo：SAVR-1144-8K-cd1.mp4 -> SAVR-1144-8K.nfo
-                    # （v1.19.0 反馈 99：多 CD 选集的 nfo 以基名命名，分片名匹配不到）
                     base = _cd_base_stem(stem)
                     if base != stem:
-                        nf = lower.get(base + ".nfo")
+                        be = lower.get(base + ".nfo")
+                        nf = be.name if be is not None else None
                 if nf:
-                    nfo_dirs.add(dirpath)
-                    # v1.19.0 反馈 99：多 CD 选集的 nfo 以「选集基名」命名，覆盖整个文件夹。
-                    # 必须把文件夹内所有分片都按该 nfo 索引，才能归组成「选集」且每个分片都带元数据；
-                    # 否则只索引首个分片、其余被跳过，选集归组失败、信息反而更少。
-                    is_cd_set = (len(vids) >= 2
-                                 and any(_cd_number(os.path.splitext(x)[0]) is not None
-                                         for x in vids))
-                    if is_cd_set:
-                        for vv in vids:
-                            info = nfo.parse_movie(os.path.join(dirpath, nf))
-                            _index_movie(info, os.path.join(dirpath, vv), dirpath,
-                                         root, counts, progress, library_name, mode)
-                    else:
-                        _do_same_nfo(dirpath, nf, v, root, counts, progress, library_name, mode)
+                    hit = (v, nf)
                     break
 
-    # 第二遍：索引裸视频文件 / 子文件（跳过 nfo 文件夹及其子树）
-    for dirpath, dirnames, filenames in os.walk(root):
-        if _under(dirpath, nfo_dirs):
+        if hit:
+            node.prune()
+            v, nf = hit
+            # 多 CD 选集：nfo 以「选集基名」命名，覆盖整个文件夹 —— 必须把文件夹内所有
+            # 分片都按该 nfo 索引，才能归组成「选集」且每个分片都带元数据。
+            is_cd_set = (len(vids) >= 2 and any(
+                _cd_number(os.path.splitext(x)[0]) is not None for x in vids))
+            if is_cd_set:
+                # nfo 只读一次，每个分片用副本 —— 旧实现是每片重开一次 nfo（同样的网络往返）。
+                base_info = nfo.parse_movie(os.path.join(folder, nf), names=lower)
+                for vv in vids:
+                    _index_movie(dict(base_info), os.path.join(folder, vv), folder, root,
+                                 counts, progress, library_name, mode,
+                                 st=node.stat_of(vv), names=lower)
+            else:
+                _do_same_nfo(folder, nf, v, root, counts, progress,
+                             library_name, mode, node, pnames)
             continue
-        for f in filenames:
-            if f.lower().endswith(VIDEO_EXTS):
-                _do_bare_video(os.path.join(dirpath, f), root, counts, progress,
-                               library_name, mode)
+
+        # ④ 没有任何 nfo：裸视频按「单片」索引（旧版第二遍做的事）
+        for v in vids:
+            _do_bare_video(os.path.join(folder, v), root, counts, progress,
+                           library_name, mode, st=node.stat_of(v), names=lower,
+                           pnames=pnames)
 
     # v1.15.0：把 cd1…cdN 连续序号的视频归组为「一部 + 选集」（不动磁盘）
     try:
-        counts["grouped"] = group_cd_sets(root)
+        counts["grouped"] = group_cd_sets(root, seen=seen, visited=visited)
         # v2.0.11（用户反馈 1）：归组刚改写了 parent_id —— 而 person.works 是按
         # 「一部片算一部」折算计数的，必须在归组**之后**重算，否则演员库 / 导演库里
         # 同一部多碟片会被数成 N 部（首页与媒体库已经合并，只有人物反查没合并）。
@@ -258,25 +429,32 @@ def _scan_root(root: str, progress: Callable[[str], None] = None,
 
 
 def _finalize_movie(info: dict, video: str, folder: str, root: str,
-                    library_name, mode: str) -> dict:
-    """补齐文件相关字段（路径/大小/日期/画质/本地封面）。"""
+                    library_name, mode: str, st=None, names=None) -> dict:
+    """补齐文件相关字段（路径/大小/日期/画质/本地封面）。
+
+    v2.1.0：`st=(size, mtime)` 与 `names={小写名: 原名}` 由目录枚举顺手带来，
+    给了就**一次系统调用都不发**；不给（`rescan_one` 这类单点刷新）才退回原路。
+    """
     info["file_path"] = video
     info["library"] = _lib_value(root, library_name)
     info["sort_title"] = (info.get("sort_title") or info.get("title") or "").lower()
-    try:
-        info["file_size"] = os.path.getsize(video)
-        info["file_mtime"] = os.path.getmtime(video)
-    except OSError:
-        info["file_size"] = None
-        info["file_mtime"] = None
-    info["added_date"] = mm.file_added_date(video)
+    if st is not None:
+        info["file_size"], info["file_mtime"] = st
+    else:
+        try:
+            info["file_size"] = os.path.getsize(video)
+            info["file_mtime"] = os.path.getmtime(video)
+        except OSError:
+            info["file_size"] = None
+            info["file_mtime"] = None
+    info["added_date"] = mm.file_added_date(video, mtime=info.get("file_mtime"))
     q = mm.infer_quality(video)
     res = info.pop("resolution", "") or ""
     if res and res not in q:
         q = (res + "," + q).strip(",")
     info["quality"] = q
     if not info.get("poster") or not info.get("fanart"):
-        p, fa = mm.find_local_images(folder, os.path.basename(video))
+        p, fa = mm.pick_local_images(names, folder, os.path.basename(video))
         info["poster"] = info.get("poster") or p
         info["fanart"] = info.get("fanart") or fa
     info.pop("nfo_dir", None)
@@ -287,8 +465,9 @@ def _finalize_movie(info: dict, video: str, folder: str, root: str,
 
 
 def _index_movie(info: dict, video: str, folder: str, root: str, counts: dict,
-                 progress, library_name, mode: str, label: str = "电影"):
-    info = _finalize_movie(info, video, folder, root, library_name, mode)
+                 progress, library_name, mode: str, label: str = "电影",
+                 st=None, names=None):
+    info = _finalize_movie(info, video, folder, root, library_name, mode, st, names)
     actors = info.pop("actors", [])
     directors = info.pop("directors", [])
     people = actors + [dict(d, type="Director") for d in directors]
@@ -308,52 +487,76 @@ def _index_movie(info: dict, video: str, folder: str, root: str, counts: dict,
 
 
 def _do_movie(folder: str, root: str, counts: dict, progress, library_name=None,
-              mode: str = "overwrite"):
+              mode: str = "overwrite", node=None, pnames=None):
     try:
-        info = nfo.parse_movie(os.path.join(folder, "movie.nfo"))
-        video = _find_video(folder)
+        info = nfo.parse_movie(os.path.join(folder, "movie.nfo"),
+                               names=(node.by_lower if node is not None else None))
+        video, size, mtime = _pick_video(node, folder)
         if not video:
             return
-        _index_movie(info, video, folder, root, counts, progress, library_name, mode)
+        st = (size, mtime) if size is not None else None
+        _index_movie(info, video, folder, root, counts, progress, library_name, mode,
+                     st=st, names=(node.by_lower if node is not None else None))
     except Exception as e:
         # nfo 损坏时回退：仍按裸视频索引，避免文件丢失
-        video = _find_video(folder)
+        video, size, mtime = _pick_video(node, folder)
+        if not video:
+            return
         if progress:
             progress(f"[nfo解析失败，回退] {folder}: {e}")
-        if video:
-            _do_bare_video(video, root, counts, progress, library_name, mode)
+        _do_bare_video(video, root, counts, progress, library_name, mode,
+                       st=((size, mtime) if size is not None else None),
+                       names=(node.by_lower if node is not None else None),
+                       pnames=pnames)
 
 
 def _do_same_nfo(folder: str, nfo_name: str, video_name: str, root: str, counts: dict,
-                 progress, library_name=None, mode: str = "overwrite"):
+                 progress, library_name=None, mode: str = "overwrite", node=None,
+                 pnames=None):
     """与视频同名的单项 nfo（如 390JAC-240.nfo + 390JAC-240.mp4）。"""
     video = os.path.join(folder, video_name)
+    st = node.stat_of(video_name) if node is not None else None
+    names = node.by_lower if node is not None else None
     try:
-        info = nfo.parse_movie(os.path.join(folder, nfo_name))
-        _index_movie(info, video, folder, root, counts, progress, library_name, mode)
+        info = nfo.parse_movie(os.path.join(folder, nfo_name), names=names)
+        _index_movie(info, video, folder, root, counts, progress, library_name, mode,
+                     st=st, names=names)
     except Exception as e:
         # nfo 损坏时回退：仍按裸视频索引，避免文件丢失
         if progress:
             progress(f"[nfo解析失败，回退] {folder}/{nfo_name}: {e}")
-        _do_bare_video(video, root, counts, progress, library_name, mode)
+        _do_bare_video(video, root, counts, progress, library_name, mode,
+                       st=st, names=names, pnames=pnames)
 
 
 def _do_tvshow(folder: str, root: str, counts: dict, progress, library_name=None,
-               mode: str = "overwrite", nfo_dirs: set = None):
+               mode: str = "overwrite", node=None, seen=None, visited=None):
+    """剧集目录：tvshow.nfo 一条 + 各季分集。
+
+    v2.1.0（路线 A）：`node` 是 `_scan_root` 已经枚举好的本目录，季目录直接读
+    `node.dirs`（零往返）；每个季目录只 `os.scandir` **一次**取全文件与元数据。
+    旧实现每集要付「`listdir(sp)`（找 nfo）+ `_find_video` 内再一次 `listdir(sp)` +
+    `listdir(sp)`（找裸视频）+ getsize + getmtime + file_added_date + 11 次 exists」。
+    """
     nfo_path = os.path.join(folder, "tvshow.nfo")
+    names = node.by_lower if node is not None else None
+    st = node.stat_of("tvshow.nfo") if node is not None else None
     sid = None
     try:
-        info = nfo.parse_tvshow(nfo_path)
+        info = nfo.parse_tvshow(nfo_path, names=names)
         info["library"] = _lib_value(root, library_name)
         info["sort_title"] = (info["sort_title"] or info["title"]).lower()
         info["quality"] = mm.infer_quality(os.path.basename(folder))
-        info["added_date"] = mm.file_added_date(nfo_path)
-        try:
-            info["file_mtime"] = os.path.getmtime(nfo_path)
-        except OSError:
-            info["file_mtime"] = None
+        if st is not None:
+            info["file_mtime"] = st[1]
+        else:
+            try:
+                info["file_mtime"] = os.path.getmtime(nfo_path)
+            except OSError:
+                info["file_mtime"] = None
+        info["added_date"] = mm.file_added_date(nfo_path, mtime=info.get("file_mtime"))
         if not info.get("poster") or not info.get("fanart"):
-            p, fa = mm.find_local_images(folder)
+            p, fa = mm.pick_local_images(names, folder)
             info["poster"] = info.get("poster") or p
             info["fanart"] = info.get("fanart") or fa
         info.pop("nfo_dir", None)
@@ -382,44 +585,53 @@ def _do_tvshow(folder: str, root: str, counts: dict, progress, library_name=None
             progress(f"[跳过] {folder}: {e}")
         return
 
-    # 扫描季目录
-    try:
-        entries = os.listdir(folder)
-    except OSError:
-        return
-    for season in entries:
-        sp = os.path.join(folder, season)
-        if not os.path.isdir(sp) or not re_season(season):
-            continue
-        if nfo_dirs is not None:
-            nfo_dirs.add(sp)
+    # 扫描季目录：名字来自已枚举结果；`node` 缺失时（单点刷新）才退回 listdir
+    if node is not None:
+        season_names = list(node.dirs)
+    else:
         try:
-            nfo_files = [f for f in os.listdir(sp) if f.lower().endswith(".nfo")
-                         and f.lower() != "tvshow.nfo"]
+            season_names = os.listdir(folder)
         except OSError:
+            return
+    for season in season_names:
+        if not re_season(season):
             continue
+        sp = os.path.join(folder, season)
+        snode = _make_node(sp)          # ← 一个季目录只枚举一次
+        if snode is None:
+            continue
+        sl = snode.by_lower
+        # 告诉 group_cd_sets「这个目录我走过了、这些文件我真见到了」，
+        # 否则它会为每一集再各发一次 exists（季目录不在 _iter_nodes 的 visited 里）。
+        if visited is not None:
+            visited.add(sp)
+        if seen is not None:
+            for _n in snode.files:
+                seen.add(os.path.join(sp, _n))
+        nfo_files = [n for n in snode.files
+                     if n.lower().endswith(".nfo") and n.lower() != "tvshow.nfo"]
         handled = set()
         # 1) 分集 nfo
         for f in nfo_files:
             try:
                 ep = nfo.parse_episode(os.path.join(sp, f),
-                                       parent_title=info["title"], parent_id=sid)
-                video = _find_video(sp, f)
+                                       parent_title=info["title"], parent_id=sid,
+                                       names=sl)
+                video, v_size, v_mtime = _pick_video(snode, sp, f)
                 if not video:
                     continue
                 handled.add(os.path.basename(video).lower())
                 ep["file_path"] = video
                 ep["library"] = _lib_value(root, library_name)
-                try:
-                    ep["file_size"] = os.path.getsize(video)
-                    ep["file_mtime"] = os.path.getmtime(video)
-                except OSError:
+                if v_size is not None:
+                    ep["file_size"], ep["file_mtime"] = v_size, v_mtime
+                else:
                     ep["file_size"] = None
                     ep["file_mtime"] = None
-                ep["added_date"] = mm.file_added_date(video)
+                ep["added_date"] = mm.file_added_date(video, mtime=ep.get("file_mtime"))
                 ep["quality"] = mm.infer_quality(video)
                 if not ep.get("poster"):
-                    p, _ = mm.find_local_images(sp, os.path.basename(video))
+                    p, _ = mm.pick_local_images(sl, sp, os.path.basename(video))
                     ep["poster"] = p
                 ep.pop("nfo_dir", None)
                 ep.pop("parent_title", None)
@@ -437,29 +649,39 @@ def _do_tvshow(folder: str, root: str, counts: dict, progress, library_name=None
                 if progress:
                     progress(f"[跳过分集] {f}: {e}")
         # 2) 季目录下的裸视频（无同名 nfo）→ 按分集入库
-        try:
-            season_files = os.listdir(sp)
-        except OSError:
-            continue
-        for f in season_files:
+        nfo_stems = {os.path.splitext(nf)[0].lower() for nf in nfo_files}
+        for f in list(snode.files):
             if not f.lower().endswith(VIDEO_EXTS) or f.lower() in handled:
                 continue
-            if any(os.path.splitext(nf)[0].lower() == os.path.splitext(f)[0].lower()
-                   for nf in nfo_files):
+            if os.path.splitext(f)[0].lower() in nfo_stems:
                 continue
             _do_bare_episode(os.path.join(sp, f), sid, info["title"], sp, folder,
-                             root, counts, progress, library_name, mode)
+                             root, counts, progress, library_name, mode,
+                             st=snode.stat_of(f), names=sl,
+                             show_names=(node.by_lower if node is not None else None))
 
 
 def _do_bare_episode(video: str, parent_id, parent_title: str, season_dir: str,
                      show_dir: str, root: str, counts: dict, progress,
-                     library_name=None, mode: str = "overwrite"):
-    """季目录下的裸视频文件：识别 SxxExx / 第N集，按分集入库。"""
+                     library_name=None, mode: str = "overwrite",
+                     st=None, names=None, show_names=None):
+    """季目录下的裸视频文件：识别 SxxExx / 第N集，按分集入库。
+
+    v2.1.0：`st`/`names`（季目录）与 `show_names`（剧集根目录）都由调用方枚举带来，
+    不再 getsize/getmtime/file_added_date/exists。
+    """
     try:
         season, episode, title = _infer_episode(os.path.basename(video))
-        poster, fanart = mm.find_local_images(season_dir, os.path.basename(video))
+        poster, fanart = mm.pick_local_images(names, season_dir, os.path.basename(video))
         if not poster:
-            poster, _ = mm.find_local_images(show_dir)
+            poster, _ = mm.pick_local_images(show_names, show_dir)
+        if st is not None:
+            file_size, file_mtime = st
+        else:
+            try:
+                file_size, file_mtime = os.path.getsize(video), os.path.getmtime(video)
+            except OSError:
+                file_size = file_mtime = None
         info = {
             "kind": "episode",
             "title": title,
@@ -482,13 +704,13 @@ def _do_bare_episode(video: str, parent_id, parent_title: str, season_dir: str,
             "runtime": None,
             "country": None,
             "studio": None,
-            "file_size": os.path.getsize(video),
-            "file_mtime": os.path.getmtime(video),
+            "file_size": file_size,
+            "file_mtime": file_mtime,
             "quality": mm.infer_quality(video),
             "tmdb_id": None,
             "certification": None,
             "collection": None,
-            "added_date": mm.file_added_date(video),
+            "added_date": mm.file_added_date(video, mtime=file_mtime),
             "favorite": 0,
             "play_count": 0,
             "last_played": None,
@@ -507,11 +729,31 @@ def _do_bare_episode(video: str, parent_id, parent_title: str, season_dir: str,
 
 
 def _do_bare_video(path: str, root: str, counts: dict, progress, library_name=None,
-                   mode: str = "overwrite"):
-    """索引一个裸视频文件：从文件名推断片名 / 年份 / 画质，并查找本地封面。"""
+                   mode: str = "overwrite", st=None, names=None, pnames=None):
+    """索引一个裸视频文件：从文件名推断片名 / 年份 / 画质，并查找本地封面。
+
+    v2.1.0（路线 A）：`st=(size, mtime)`、`names`（本目录文件名映射）、
+    `pnames`（**父**目录文件名映射，替代旧的 `find_local_images_near` 向上再 `listdir` 一次）
+    都由调用方枚举带来。三者齐全时本函数**一次网络往返都不发**。
+    """
     try:
         title, year = _infer_title_year(os.path.basename(path))
-        poster, fanart = mm.find_local_images_near(path)
+        folder = os.path.dirname(path)
+        poster, fanart = mm.pick_local_images(names, folder, os.path.basename(path))
+        if not poster or not fanart:
+            # 上层目录的图（合辑/剧集根常把图片放上层）；用父目录已枚举的名字，不再 listdir
+            parent = os.path.dirname(folder)
+            if parent and parent != folder:      # 盘根 / 已到顶：与旧 find_local_images_near 一致
+                p2, f2 = mm.pick_local_images(pnames, parent)
+                poster = poster or p2
+                fanart = fanart or f2
+        if st is not None:
+            file_size, file_mtime = st
+        else:
+            try:
+                file_size, file_mtime = os.path.getsize(path), os.path.getmtime(path)
+            except OSError:
+                file_size = file_mtime = None
         info = {
             "kind": "movie",
             "title": title,
@@ -534,13 +776,13 @@ def _do_bare_video(path: str, root: str, counts: dict, progress, library_name=No
             "runtime": None,
             "country": None,
             "studio": None,
-            "file_size": os.path.getsize(path),
-            "file_mtime": os.path.getmtime(path),
+            "file_size": file_size,
+            "file_mtime": file_mtime,
             "quality": mm.infer_quality(path),
             "tmdb_id": None,
             "certification": None,
             "collection": None,
-            "added_date": mm.file_added_date(path),
+            "added_date": mm.file_added_date(path, mtime=file_mtime),
             "favorite": 0,
             "play_count": 0,
             "last_played": None,
@@ -636,19 +878,31 @@ def _clean_cd_title(title: str, cd: int) -> str:
     return re.sub(r"\s{2,}", " ", t)
 
 
-def group_cd_sets(root: str) -> int:
+def group_cd_sets(root: str, seen=None, visited=None) -> int:
     """把同一目录下 cd1…cdN 连续序号的视频归组为「一部 + 选集」。
 
     归组单位 = 目录（实测所有多分片集均单目录，无跨目录）。
     代表 = 名称排序最靠前的分片（其 nfo 的标题/海报/简介作为整个选集对外展示信息）；
     幂等：每轮先清空本目录内的旧分组，再重新归组 —— 文件被删后重扫能自动拆回独立影片。
     不动磁盘。返回本轮改动（写入/重置）的记录数。
+
+    v2.1.0（路线 A）：`seen` / `visited` 是这一遍扫描**真枚举到的**视频路径与目录。
+    给了就先把「文件还在不在」判在内存里 —— 旧实现对 `media_for_prune()` 回来的
+    **每一行**都 `os.path.exists(fp)`，本机 4.9 万行就是 4.9 万次网络往返，
+    恰好在整库扫描的最后一步把前面省下的时间又付出去。
     """
     root = os.path.abspath(root)
     rows = db.media_for_prune(root=root)
     by_dir = {}
     for r in rows:
         by_dir.setdefault(os.path.dirname(r["file_path"]), []).append(r)
+
+    def _alive(fp: str) -> bool:
+        if seen is not None and fp in seen:
+            return True
+        if visited is not None and os.path.dirname(fp) in visited:
+            return False                      # 这个目录这一遍走过了，里面没它 = 真没了
+        return os.path.exists(fp)             # 剪枝掉的子树 / 不在本根：只能问磁盘
 
     changed = 0
     for d, group in by_dir.items():
@@ -660,7 +914,7 @@ def group_cd_sets(root: str) -> int:
         cds = []
         for r in group:
             fp = r.get("file_path")
-            if not fp or not os.path.exists(fp):
+            if not fp or not _alive(fp):
                 continue
             n = _cd_number(os.path.splitext(os.path.basename(fp))[0])
             if n is not None:

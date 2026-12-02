@@ -21,11 +21,88 @@ import re
 import sqlite3
 import sys
 import threading
+import time
+import zlib                       # v2.2.0：随机种子的「筛选签名」用它算（跨进程稳定）
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Optional
 
 _LOCK = threading.RLock()
 _LOCAL = threading.local()
+# ---------------------------------------------------------------- 关于全局 _LOCK（v2.1.4 实测结论）
+# 压测发现：8 线程并发跑同一条 search_media 时，吞吐恒在 650 req/s（1 线程 658），
+# 单次 p50 从 1.39ms 线性涨到 11.91ms —— 看着像「全局 RLock 把只读查询串行化了」。
+# **但把 30 个纯 SELECT 函数的锁换成 nullcontext 之后，反而更慢**：
+#     workers=1  684 req/s   p50=1.36ms
+#     workers=2  540 req/s   p50=3.70ms
+#     workers=4  357 req/s   p50=10.85ms
+#     workers=8  237 req/s   p50=33.84ms     ← 去掉锁后吞吐掉到 1/3
+# 根因：并发不是免费的 —— 每个线程有自己的连接，也就有自己那一份
+# `cache_size=16MB` 页缓存与 mmap，8 个线程 = 8 份互不共享的缓存，命中率暴跌；
+# 再加上 GIL 与 SQLite 原生线程抢 CPU。而「排一条队、共用一份热缓存」反而是最优解。
+# ⇒ **结论：这把锁保留**。它不是瓶颈，是让查询走热缓存的调度器。
+# 真要提吞吐只能减少查询次数（本版的派生缓存就是干这个的），不是拆锁。
+
+# ---------------------------------------------------------------- 写纪元（v2.1.4）
+# 「全量快照 / 聚合结果」类缓存靠它失效：**任何写 media / media_people 的语句都会
+# 让 `_MEDIA_EPOCH` +1**，读方比对纪元就知道要不要重算。
+#
+# 为什么不用 `PRAGMA data_version`：SQLite 明确「同一连接内的提交不改变它」，
+# 而本项目所有写都走线程内复用的同一条连接 → 永远不变，等于没做。
+# 为什么不逐处加 `_bump()`：写 media 的语句散在 15 处，漏一处就是「界面显示旧数据」
+# 这种最难查的 bug。改为在 `_PooledConn.execute()` 里拦一道 —— 只要代码走
+# `conn.execute("UPDATE media …")` 就必然被看见（全库 31 处 `commit` 全经此路）。
+_MEDIA_EPOCH = 0
+_WRITE_HEADS = ("insert", "update", "delete", "replace")
+# 派生结果缓存：{key: (epoch, deadline, value)}。写库时整体清空。
+_CACHE = {}
+
+
+def media_epoch() -> int:
+    """当前 media 表的写纪元。缓存键里带上它即可自动失效。"""
+    return _MEDIA_EPOCH
+
+
+def _bump_if_media_write(sql) -> None:
+    """写 media / media_people 时推进纪元。开销：每条 SQL 一次 40 字符切片。"""
+    global _MEDIA_EPOCH
+    head = str(sql or "")[:40].lower()
+    if not head or not head.startswith(_WRITE_HEADS):
+        return
+    # 所有写语句的表名都在前 40 字符内（`UPDATE media SET` / `INSERT INTO media(`
+    # / `DELETE FROM media WHERE` / `INSERT OR REPLACE INTO media_people`），
+    # 所以只查这一小段就够，不必对整条 SQL 做大写/小写转换。
+    # `people` 也算：演员名 / 头像 / 收藏变化会让「演员库」与「引导向量」的词表过期，
+    # 用同一个纪元最省心（代价只是多算一次，不会出错）。
+    if "media" in head or "people" in head:
+        _MEDIA_EPOCH += 1
+        _CACHE.clear()          # 写库 → 所有派生缓存一次性作废（条目数很少，整体清最省心）
+
+
+# ---------------------------------------------------------------- 派生结果缓存（v2.1.4）
+# 压测里最贵的三条「只读聚合」：
+#   folder_stats(16 条路径) 250ms   ← 文件夹页每次切回来都重算
+#   media_for_insight()     288ms   ← 智能推荐 / 引导向量 / 画像概览每次都要
+#   people_links_map(全量)   54ms×2  ← 推荐每次建候选池都要
+# 三者都只依赖 media / media_people 的**内容**，而内容一变 `_MEDIA_EPOCH` 就会 +1，
+# 所以直接拿纪元当缓存版本号即可，不需要逐处失效。
+def _cache_get(key):
+    it = _CACHE.get(key)
+    if it is None:
+        return None
+    epoch, deadline, val = it
+    if epoch != _MEDIA_EPOCH:
+        _CACHE.pop(key, None)
+        return None
+    if deadline is not None and time.time() > deadline:
+        _CACHE.pop(key, None)
+        return None
+    return val
+
+
+def _cache_put(key, val, ttl=None):
+    _CACHE[key] = (_MEDIA_EPOCH, (time.time() + ttl) if ttl else None, val)
+    return val
 
 
 def db_path() -> str:
@@ -79,6 +156,20 @@ class _PooledConn:
 
     def close(self):                     # 故意不关：连接由线程内复用
         pass
+
+    # v2.1.4：写 media / media_people 时推进「写纪元」（缓存失效用）。
+    # 三个入口都要覆盖：`execute`（单条）、`executemany`（批量）、`executescript`（DDL/脚本）。
+    def execute(self, sql, params=()):
+        _bump_if_media_write(sql)
+        return self._c.execute(sql, params)
+
+    def executemany(self, sql, seq):
+        _bump_if_media_write(sql)
+        return self._c.executemany(sql, seq)
+
+    def executescript(self, script):
+        _bump_if_media_write(script)
+        return self._c.executescript(script)
 
     def really_close(self):
         self._c.close()
@@ -160,6 +251,15 @@ def init_db() -> None:
                     added_time  REAL DEFAULT (strftime('%s','now'))
                 );
 
+                -- v2.1.5（推荐 P0-2）：真正的「收藏时间」。
+                -- `media.added_time` 是**入库**时间（扫描那一刻），不是用户点星标的时间，
+                -- 拿它做画像时间衰减等于「按入库批次衰减」，老库整体被压扁。
+                -- 这里只记「点星标那一刻」；历史收藏没有这一行时，读取端回退到 added_time。
+                CREATE TABLE IF NOT EXISTS fav_time (
+                    media_id    INTEGER PRIMARY KEY,
+                    ts          REAL NOT NULL          -- Unix 秒
+                );
+
                 CREATE TABLE IF NOT EXISTS people (
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     name        TEXT NOT NULL UNIQUE,
@@ -203,6 +303,17 @@ def init_db() -> None:
             )
             _migrate(conn)
             _ensure_indexes(conn)
+            # v2.1.5：收藏时间的一次性迁移 —— 老库的收藏没有 `fav_time` 行，
+            # 用 `added_time`（入库时间，比真实收藏时间早但方向正确）兜底补一行。
+            # 只在表**完全为空**时做，避免每次启动都扫一遍 media。
+            try:
+                if not conn.execute("SELECT 1 FROM fav_time LIMIT 1").fetchone():
+                    conn.execute(
+                        "INSERT OR IGNORE INTO fav_time(media_id, ts) "
+                        "SELECT id, COALESCE(added_time, strftime('%s','now')) "
+                        "FROM media WHERE favorite=1")
+            except Exception:
+                pass
             conn.commit()
         finally:
             conn.close()
@@ -244,6 +355,48 @@ _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_wallp_urating ON media(parent_id, user_rating DESC, year DESC, id ASC)",
     "CREATE INDEX IF NOT EXISTS idx_wallp_play   ON media(parent_id, play_count DESC, year DESC, id ASC)",
     "CREATE INDEX IF NOT EXISTS idx_wallp_size   ON media(parent_id, file_size DESC, year DESC, id ASC)",
+    # v2.1.4（全量压测查出的**真缺陷**）：上面这批只覆盖了一半排序键、且只覆盖一个方向。
+    # 压测（5 万条、`top_only=True`）实测：
+    #   · 完全没有对齐索引的 kind / premiere / year / favorite / runtime / last_played：
+    #     首屏 12~23ms、翻到 2 万条 20~42ms —— 每次都 `SCAN m` + `TEMP B-TREE`；
+    #   · rating / user_rating / file_size / play_count / added_time 的 **ASC 方向**
+    #     同样如此（`idx_wallp_rating` 等是 `<列> DESC, year DESC` 混合方向，
+    #     正序扫不出来，反扫也满足不了 ORDER BY 的混合方向）。
+    # 补 11 条 ASC 对齐索引后（同一副本库 A/B）：首屏 12~23ms → **0.03~0.04ms**，
+    # 深翻页 20~42ms → **0.33~0.53ms**；整库体积 191.2 → 199.3 MB（+4.3%），
+    # 2000 条 INSERT 94ms（一次性可忽略）。
+    # 为什么只补 ASC 不补双向：UI 默认 `wall_prefs.asc = True`，DESC 是用户点箭头才切，
+    # 实测 DESC 侧仍残留 20ms 级（不是 200ms 级），补全要再翻一倍索引体积，不值。
+    "CREATE INDEX IF NOT EXISTS idx_wallp_kind   ON media(parent_id, kind ASC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_prem   ON media(parent_id, premiere ASC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_year   ON media(parent_id, year ASC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_fav    ON media(parent_id, favorite ASC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_last   ON media(parent_id, last_played ASC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_time_a ON media(parent_id, added_time ASC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_rtg_a  ON media(parent_id, rating ASC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_urt_a  ON media(parent_id, user_rating ASC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_play_a ON media(parent_id, play_count ASC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_size_a ON media(parent_id, file_size ASC, year DESC, id ASC)",
+    # 「时长」排序是**表达式**（runtime 存的是 'HH:MM:SS' 文本），普通索引帮不上，
+    # 只能建表达式索引。SQLite 的索引表达式里**不能带表别名 `m.`**，所以这里去掉前缀。
+    "CREATE INDEX IF NOT EXISTS idx_wallp_rt     ON media(parent_id, "
+    "(CAST(substr(IFNULL(runtime,''),1,2) AS INTEGER)*3600"
+    " + CAST(substr(IFNULL(runtime,''),4,2) AS INTEGER)*60"
+    " + CAST(substr(IFNULL(runtime,''),7,2) AS INTEGER)) ASC, year DESC, id ASC)",
+    # 反向再补 6 条：ASC 索引**反扫满足不了** `ORDER BY <列> DESC, year DESC, id ASC`
+    # 这种混合方向（反扫得到的是 `<列> DESC, year ASC, id DESC`），规划器于是退回
+    # 全表扫 + TEMP B-TREE。实测 DESC 侧首屏 20~35ms、深尾 288~402ms；
+    # 补完各 6 条后应降到 2ms 量级（rating/user_rating/file_size/play_count/added_time
+    # 的 DESC 版本来就有 `idx_wallp_*`，不必重复）。
+    "CREATE INDEX IF NOT EXISTS idx_wallp_kind_d ON media(parent_id, kind DESC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_prem_d ON media(parent_id, premiere DESC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_year_d ON media(parent_id, year DESC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_fav_d  ON media(parent_id, favorite DESC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_last_d ON media(parent_id, last_played DESC, year DESC, id ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_wallp_rt_d   ON media(parent_id, "
+    "(CAST(substr(IFNULL(runtime,''),1,2) AS INTEGER)*3600"
+    " + CAST(substr(IFNULL(runtime,''),4,2) AS INTEGER)*60"
+    " + CAST(substr(IFNULL(runtime,''),7,2) AS INTEGER)) DESC, year DESC, id ASC)",
     "CREATE INDEX IF NOT EXISTS idx_media_path       ON media(file_path)",
     "CREATE INDEX IF NOT EXISTS idx_media_collection ON media(collection)",
     "CREATE INDEX IF NOT EXISTS idx_media_lib_kind   ON media(library, kind)",
@@ -634,11 +787,174 @@ def _media_where(keyword: str = "", kind: Optional[str] = None, genre: Optional[
         # 顶栏搜索框的提示语写了「片名 / 类型 / 演员」，但标签一直是搜不到的。
         # 注意：`_media_where` 被 search_media / count_media **共用**，改这里两边一起生效，
         # 参数顺序必须与占位符顺序一致（title → plot → tags）。
-        clauses.append("(m.title LIKE ? OR m.plot LIKE ? OR IFNULL(m.tags,'') LIKE ?)")
-        params.append(f"%{keyword}%")
-        params.append(f"%{keyword}%")
-        params.append(f"%{keyword}%")
+        #
+        # v2.1.5（P1-3）：建过全文索引就走 FTS5（实测 240ms → 1.3ms，185 倍）。
+        # 三个前提缺一不可，任一不满足就退回 LIKE：
+        #   ① 索引表存在且非空（用户没点「构建」就用 LIKE，零风险）；
+        #   ② 关键词 ≥3 字符 —— trigram 分词按 3 字一组切，2 字查不出东西；
+        #   ③ 索引与库「大致同步」（见 `fts_fresh()`），否则宁可慢也不能漏结果。
+        if len(keyword) >= 3 and fts_fresh():
+            clauses.append("m.id IN (SELECT rowid FROM media_fts "
+                           "WHERE media_fts MATCH ?)")
+            params.append(_fts_query(keyword))
+        else:
+            clauses.append("(m.title LIKE ? OR m.plot LIKE ? OR IFNULL(m.tags,'') LIKE ?)")
+            params.append(f"%{keyword}%")
+            params.append(f"%{keyword}%")
+            params.append(f"%{keyword}%")
     return ((" WHERE " + " AND ".join(clauses)) if clauses else ""), params
+
+
+# ---------------------------------------------------------------- 全文索引（v2.1.5 P1-3）
+# 压测结论（真机 5 万片，`パンスト` 这类两三个假名的词）：
+#   LIKE 全表 240ms；FTS5 trigram 索引 1.3ms（**185 倍**）。
+# 为什么必须索引 **title + plot + tags 三列**：
+#   只索引 title+tags 时体积只 +30.7MB，但会**漏命中**（2000 vs LIKE 的 2339 条）——
+#   「搜索少结果」比「搜索慢」严重得多，所以宁可 +132MB。
+# 为什么默认**不建**：索引是纯派生数据，建一次要 12.7 秒、132MB；不建则完全退回
+#   LIKE（行为与上一版一致）。入口在「工具 → 服务管理 → 全文索引」。
+_FTS_OK = None          # None=没探测过 / True / False
+_FTS_ROWS = {"n": -1}
+
+
+def fts_supported() -> bool:
+    """当前 SQLite 是否支持 FTS5 + trigram（打包版也要真探测，不能假设）。"""
+    global _FTS_OK
+    if _FTS_OK is not None:
+        return _FTS_OK
+    try:
+        conn = get_conn()
+        try:
+            conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS _fts_probe "
+                         "USING fts5(x, tokenize='trigram')")
+            conn.execute("DROP TABLE _fts_probe")
+            _FTS_OK = True
+        finally:
+            conn.close()
+    except Exception:
+        _FTS_OK = False
+    return _FTS_OK
+
+
+def fts_rows() -> int:
+    """索引里有多少行；表不存在 → 0。**带缓存** —— `fts_fresh()` 会随每次搜索调用，
+    而 `COUNT(*) FROM media_fts` 在 FTS5 上要扫一遍索引（实测 8~15ms），
+    放进「写纪元感知」的派生缓存里，扫描/收藏一改就自动失效。"""
+    hit = _cache_get(("fts_rows",))
+    if hit is not None:
+        return int(hit)
+    try:
+        conn = get_conn()
+        try:
+            n = int(conn.execute("SELECT COUNT(*) FROM media_fts").fetchone()[0])
+        finally:
+            conn.close()
+        return int(_cache_put(("fts_rows",), n))
+    except Exception:
+        return 0
+
+
+def fts_fresh(slack=0.02) -> bool:
+    """索引与 media 是否「大致同步」。
+
+    扫描新片后索引会落后；落后超过 2% 就一律退回 LIKE —— 宁可慢 240ms，
+    也不能在用户刚扫完 3000 部新片时搜不到它们。
+    """
+    n = fts_rows()
+    if n <= 0:
+        return False
+    try:
+        conn = get_conn()
+        try:
+            total = int(conn.execute(
+                "SELECT COUNT(*) FROM media WHERE parent_id IS NULL").fetchone()[0])
+        finally:
+            conn.close()
+    except Exception:
+        return False
+    if total <= 0:
+        return False
+    return (total - n) <= max(1, int(total * slack)) and n <= total * 1.10
+
+
+def fts_stats() -> dict:
+    """{supported, rows, fresh, bytes, total}。设置页展示用。"""
+    total = 0
+    try:
+        conn = get_conn()
+        try:
+            total = int(conn.execute(
+                "SELECT COUNT(*) FROM media WHERE parent_id IS NULL").fetchone()[0])
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return {"supported": fts_supported(), "rows": fts_rows(),
+            "fresh": fts_fresh(), "total": total}
+
+
+def _fts_query(keyword: str) -> str:
+    """关键词 → MATCH 表达式。用**短语**（双引号）包起来，避免 `-` / `*` 被当语法。"""
+    k = str(keyword or "").replace('"', '""')
+    return '"%s"' % k
+
+
+def build_fts(progress=None, cancel=None) -> int:
+    """重建全文索引，返回索引行数。已存在则先删后建（实测 12.7 秒 / +132MB）。"""
+    if not fts_supported():
+        return 0
+    with _LOCK:
+        conn = get_conn()
+        try:
+            conn.execute("DROP TABLE IF EXISTS media_fts")
+            # 用**外部内容表**（content='media'）：索引里只存 token，正文仍从 media 读，
+            # 省掉一份重复的 title/plot/tags 文本。代价是增量更新必须给全旧值，
+            # 所以这里只做「整表重建」，不做触发器增量（扫描时不会被拖慢）。
+            conn.execute("CREATE VIRTUAL TABLE media_fts USING fts5("
+                         "title, plot, tags, content='media', content_rowid='id', "
+                         "tokenize='trigram')")
+            total = int(conn.execute(
+                "SELECT COUNT(*) FROM media WHERE parent_id IS NULL").fetchone()[0])
+            conn.execute("INSERT INTO media_fts(rowid, title, plot, tags) "
+                         "SELECT id, IFNULL(title,''), IFNULL(plot,''), IFNULL(tags,'') "
+                         "FROM media WHERE parent_id IS NULL")
+            if progress is not None:
+                try:
+                    progress(total, total)
+                except Exception:
+                    pass
+            conn.commit()
+            try:
+                conn.execute("INSERT INTO media_fts(media_fts) VALUES('optimize')")
+                conn.commit()
+            except Exception:
+                pass
+            _FTS_ROWS["n"] = -1
+            _CACHE.pop(("fts_rows",), None)      # DROP/CREATE 不推进写纪元 → 手动作废
+            return fts_rows()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return 0
+        finally:
+            conn.close()
+
+
+def drop_fts() -> None:
+    """删除全文索引（数据库体积立刻回落）。"""
+    with _LOCK:
+        conn = get_conn()
+        try:
+            conn.execute("DROP TABLE IF EXISTS media_fts")
+            conn.commit()
+        except Exception:
+            pass
+        finally:
+            conn.close()
+    _FTS_ROWS["n"] = -1
+    _CACHE.pop(("fts_rows",), None)
 
 
 _MEDIA_COLS = None
@@ -684,7 +1000,24 @@ def search_media(keyword: str = "", kind: Optional[str] = None, genre: Optional[
                                  collection, library, **filters)
     if sort == "random":
         # 用会话种子做伪随机置换：分页稳定（同一批内不重复），reshuffle() 换种子即洗牌。
-        expr = f"((m.id * {_RANDOM_MUL} + {_RANDOM_SEED}) % {_RANDOM_MOD})"
+        #
+        # ★ v2.2.0（反馈 1·「全部和媒体库的预渲染内容高度一致，两者应该独立」）：
+        #   原来置换表达式直接吃全局 `_RANDOM_SEED` —— 它是 **id 的确定性全序**，
+        #   与 WHERE 无关。于是「全部」和某个媒体库排在**同一把尺子**上：只要该库
+        #   占全库的比例高，两页取前 N 条就必然高度重合（本机实测 Javlibrary
+        #   48950 / 全部 49912 = 98%，前 24 条 **24/24 完全相同**，用户截图里
+        #   两页卡片一模一样就是这个）。
+        #   修法：种子按 **筛选签名**（WHERE + 参数）派生 —— 每个筛选组合有自己的
+        #   置换，同一组合内依旧稳定分页，`reshuffle()` 换的是基础种子、仍然
+        #   一次换掉所有页面。
+        #   ⚠ 不能用内置 `hash()`：`str` 的 hash 每个进程随机化，重启就换序。
+        try:
+            _sig = "%s|%r" % (where, [str(p) for p in params])
+            _seed = (int(_RANDOM_SEED) * 2654435761
+                     + zlib.crc32(_sig.encode("utf-8"))) % _RANDOM_MOD
+        except Exception:
+            _seed = _RANDOM_SEED
+        expr = f"((m.id * {_RANDOM_MUL} + {_seed}) % {_RANDOM_MOD})"
         direction = "ASC"
     else:
         expr = _SORT_EXPR.get(sort) or _SORT_EXPR["sort_title"]
@@ -751,7 +1084,15 @@ def folder_stats(paths, sample: int = 2) -> dict:
 
     返回 {目录路径: {"count": n, "posters": [海报/缩略图路径, ...]}}。
     只数**顶层条目**（与影片墙口径一致），并按 sort_title 取前 sample 张海报做拼贴封面。
+
+    v2.1.4：结果缓存。实测 16 条路径一次 250ms（单条 15ms），而文件夹页**每次切回来
+    都会重建页面**，等于每点一次侧栏就白扫 16 遍全表 LIKE。目录结构只在扫描后变
+    （会 bump 写纪元），另加 300s TTL 兜底「只删了空目录」这种不改 media 表的情况。
     """
+    key = ("folder_stats", tuple(paths or ()), int(sample))
+    hit = _cache_get(key)
+    if hit is not None:
+        return dict(hit)          # 浅拷贝：调用方别想改到缓存本体
     out = {}
     with _LOCK:
         conn = get_conn()
@@ -773,7 +1114,7 @@ def folder_stats(paths, sample: int = 2) -> dict:
                 out[p] = {"count": n, "posters": posters}
         finally:
             conn.close()
-    return out
+    return _cache_put(key, out, ttl=300.0)
 
 
 def rename_library(old: str, new: str) -> int:
@@ -822,16 +1163,21 @@ def collections():
 
     v1.24.0（反馈 3）：加上 `parent_id IS NULL` —— 合集页现在与影片墙一样按**顶层条目**计数，
     否则卡片上写「共 12 部」、点进去的墙却是「8 部」（差的是 CD 分片），看着像 bug。
+
+    v2.1.4：加缓存（实测 35ms）。合集页每次切回来都会调它。
     """
+    hit = _cache_get("collections")
+    if hit is not None:
+        return list(hit)
     with _LOCK:
         conn = get_conn()
         try:
-            return [(r["collection"], r["c"]) for r in conn.execute(
+            return _cache_put("collections", [(r["collection"], r["c"]) for r in conn.execute(
                 "SELECT collection, COUNT(*) c FROM media "
                 "WHERE collection IS NOT NULL AND collection<>'' "
                 "AND parent_id IS NULL "
                 "GROUP BY collection ORDER BY collection"
-            ).fetchall()]
+            ).fetchall()])
         finally:
             conn.close()
 
@@ -842,31 +1188,35 @@ def collection_posters(names, sample: int = 2) -> dict:
     **一次查询搞定**：真机有 7 千多个合集，逐名 `LIMIT 2` 要发 7 千条 SQL（实测 7 秒以上，
     页面会明显卡住）。改成按 collection 排序**一遍扫过全部顶层条目**（4.8 万行、只取 3 列），
     在 Python 里边走边收每个合集的头两张 —— 实测 ~0.3 秒。
+
+    v2.1.4：改成**缓存全量**（8254 个合集的头两张，约 1.3MB），再按 `names` 过滤。
+    合集页每次切回来都要它，而合集封面在两次扫描之间不会变。
     """
-    out = {}
     names = set(names or [])
     if not names:
-        return out
-    with _LOCK:
-        conn = get_conn()
-        try:
-            rows = conn.execute(
-                "SELECT collection c, poster, thumb FROM media "
-                "WHERE parent_id IS NULL AND collection IS NOT NULL AND collection<>'' "
-                "ORDER BY collection, sort_title COLLATE NOCASE, id").fetchall()
-        finally:
-            conn.close()
-    for r in rows:
-        name = r["c"]
-        if name not in names:
-            continue
-        bucket = out.setdefault(name, [])
-        if len(bucket) >= int(sample):
-            continue
-        pm = r["poster"] or r["thumb"]
-        if pm:
-            bucket.append(pm)
-    return out
+        return {}
+    full = _cache_get("coll_posters")
+    if full is None:
+        out_all = {}
+        with _LOCK:
+            conn = get_conn()
+            try:
+                rows = conn.execute(
+                    "SELECT collection c, poster, thumb FROM media "
+                    "WHERE parent_id IS NULL AND collection IS NOT NULL AND collection<>'' "
+                    "ORDER BY collection, sort_title COLLATE NOCASE, id").fetchall()
+            finally:
+                conn.close()
+        for r in rows:
+            name = r["c"]
+            bucket = out_all.setdefault(name, [])
+            if len(bucket) >= int(sample):
+                continue
+            pm = r["poster"] or r["thumb"]
+            if pm:
+                bucket.append(pm)
+        full = _cache_put("coll_posters", out_all)
+    return {n: list(v) for n, v in full.items() if n in names}
 
 
 def movies(limit: int = 500):
@@ -1343,6 +1693,14 @@ def people_letter_index(role_type: str = "Actor", asc: bool = True, favorite=Non
     """
     clauses, params, having, hparams = _people_clauses(
         role_type, favorite, pinned, status, has_photo, min_works, cur_year, gender)
+    # v2.1.5：加缓存。实测 Actor 45ms / Director 22ms（5818 + 1211 人全量分组），
+    # 而它只依赖「筛选条件 + people/media 内容」→ 写纪元一变就整体作废。
+    # 演员库首屏 317ms 里它占 45ms，切来切去时这 45ms 完全是白花。
+    _ck = ("people_letter", role_type, asc, favorite, pinned, status, has_photo,
+           min_works, cur_year, gender)
+    _hit = _cache_get(_ck)
+    if _hit is not None:
+        return dict(_hit)
     letter = _ACTOR_LETTER_EXPR
     sql = ("SELECT p.id AS id, " + letter + " AS lt FROM people p "
            "LEFT JOIN media_people mp ON mp.person_id = p.id "
@@ -1366,7 +1724,7 @@ def people_letter_index(role_type: str = "Actor", asc: bool = True, favorite=Non
         # 只记第一次出现的位置：置顶块里可能已经出现过该字母，后面正文里那次不必覆盖
         if key not in out:
             out[key] = i
-    return out
+    return dict(_cache_put(_ck, out))
 
 
 def all_people_ordered(role_type: str = "Actor"):
@@ -1374,8 +1732,16 @@ def all_people_ordered(role_type: str = "Actor"):
 
     额外带出 works（作品数）与 last_year（其作品的最新年份）；
     last_year 供「状态」启发式推断使用（v1.11.0：无刮削数据时按作品年份判现役/退役）。
+
+    v2.1.4：加缓存。它是「引导向量输入」与「智能推荐建画像」都要用的全量名单，
+    实测 38ms（Actor）/ 6ms（Director）；引导向量每输入一个词就调两次，
+    30ms 之外还要再走 build_profile —— 缓存后整个解析降到 15ms 级。
     """
-    return query_people(role_type=role_type, limit=0, sort="works", asc=False)
+    key = ("people_ordered", role_type or "")
+    hit = _cache_get(key)
+    if hit is not None:
+        return list(hit)
+    return _cache_put(key, query_people(role_type=role_type, limit=0, sort="works", asc=False))
 
 
 def media_with_nfo(limit: int = 1500):
@@ -1590,8 +1956,52 @@ def toggle_favorite(media_id: int) -> int:
             row = conn.execute("SELECT favorite FROM media WHERE id=?", (media_id,)).fetchone()
             new = 0 if (row and row["favorite"]) else 1
             conn.execute("UPDATE media SET favorite=? WHERE id=?", (new, media_id))
+            # v2.1.5：同步维护 fav_time。取消收藏就删掉那一行（避免「取消又重收」时
+            # 保留一个陈旧的时间戳，让一部刚点星的片子被当成两年前的旧收藏衰减掉）。
+            if new:
+                conn.execute(
+                    "INSERT OR REPLACE INTO fav_time(media_id, ts) VALUES(?, strftime('%s','now'))",
+                    (media_id,))
+            else:
+                conn.execute("DELETE FROM fav_time WHERE media_id=?", (media_id,))
             conn.commit()
+            # 纪元不用手动推进：`UPDATE media …` 的 SQL 头会被 `_bump_if_media_write`
+            # 拦到，自动 +1 并清派生缓存（含推荐的三层缓存 + fav_time 读取结果）。
             return new
+        finally:
+            conn.close()
+
+
+def fav_times() -> dict:
+    """{media_id: 收藏时间(Unix 秒)}。表可能不存在（老库 / 只读副本）→ 返回 {}。"""
+    try:
+        conn = get_conn()
+        try:
+            rows = conn.execute("SELECT media_id, ts FROM fav_time").fetchall()
+        finally:
+            conn.close()
+        return {int(r["media_id"]): float(r["ts"] or 0) for r in rows}
+    except Exception:
+        return {}
+
+
+def backfill_fav_time() -> int:
+    """把「已收藏但没有 fav_time 行」的老数据用 added_time 补一行（一次性迁移）。
+
+    返回值 = 补了多少行。在 `init_db()` 之后由设置页「重建画像时间线」调用，
+    也由 `recommend.build_profile` 在首次读到空表时静默触发一次（见 meta['fav_time_n']）。
+    """
+    with _LOCK:
+        conn = get_conn()
+        try:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO fav_time(media_id, ts) "
+                "SELECT id, COALESCE(added_time, strftime('%s','now')) "
+                "FROM media WHERE favorite=1 AND id NOT IN (SELECT media_id FROM fav_time)")
+            conn.commit()
+            return int(cur.rowcount or 0)
+        except Exception:
+            return 0
         finally:
             conn.close()
 
@@ -2422,6 +2832,12 @@ def media_for_insight(library: Optional[str] = None, favorites_only: bool = Fals
     cols = ("id, title, year, genres, studio, collection, quality, runtime, file_size, "
             "rating, user_rating, favorite, play_count, added_time, added_date, "
             "kind, library")
+    # v2.1.4：整表快照缓存（实测 288ms / 5 万条）。智能推荐**每换一批**都要它，
+    # 引导向量解析、画像概览也要 —— 原来是三处各扫一遍全表。
+    key = ("insight", library or "", bool(favorites_only))
+    hit = _cache_get(key)
+    if hit is not None:
+        return list(hit)          # 浅拷贝：5 万个指针约 0.2ms，远小于重查的 288ms
     where, params = ["parent_id IS NULL"], []
     if library:
         where.append("library=?")
@@ -2432,7 +2848,7 @@ def media_for_insight(library: Optional[str] = None, favorites_only: bool = Fals
     with _LOCK:
         conn = get_conn()
         try:
-            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+            return _cache_put(key, [dict(r) for r in conn.execute(sql, params).fetchall()])
         finally:
             conn.close()
 
@@ -2498,13 +2914,18 @@ def people_links_map(role_type: str = None, media_ids=None):
     sql = ("SELECT mp.media_id, p.name FROM media_people mp "
            "JOIN people p ON p.id=mp.person_id"
            + ((" WHERE " + " AND ".join(where)) if where else ""))
+    # v2.1.4：全量关联缓存（54ms × 2，推荐每次建候选池都要 Actor + Director 各一遍）
+    key = ("plinks", role_type or "")
+    hit = _cache_get(key)
+    if hit is not None:
+        return dict(hit)
     out = {}
     with _LOCK:
         conn = get_conn()
         try:
             for mid, name in conn.execute(sql, params):
                 out.setdefault(mid, []).append(name)
-            return out
+            return _cache_put(key, out)
         finally:
             conn.close()
 

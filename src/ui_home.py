@@ -9,6 +9,7 @@
 底部状态栏：已选 N 项 · 总大小。
 """
 import os
+import threading
 import time
 
 from PySide6.QtCore import Qt, QTimer, QEvent, Signal, QPoint, QObject
@@ -636,6 +637,19 @@ class HoverPreview(QFrame):
 
 
 class HomeListView(QWidget):
+    # v2.1.4：告诉 `MainWindow.go()` 「别销毁我，下次导航直接复用」。
+    # 首页是**最贵的一个页面**（607ms，其中 589ms 是读全库），而内容往往一模一样。
+    _LMC_KEEP = True
+
+    #: v2.2.2（0163 路线 2）：**启动时只同步读这么多行**，其余交给后台线程。
+    #  `search_media(limit=100000)` 实测 718ms（4.99 万条 / 每条一个 dict），是建窗里
+    #  最贵的一步；而表格是虚拟的（只填视口那几十行），4000 行足够首屏 + 一个滚屏。
+    #  4000 行只要 60ms —— 省下 660ms 全部挪到「启动画面还在的时候」。
+    _FAST_ROWS = 4000
+
+    #: 后台全量读完之后把 (rows, epoch) 投回主线程（跨线程必须走信号）
+    _full_ready = Signal(object, object)
+
     def __init__(self, on_open_actor=None, on_open_media=None, on_hover_media=None,
                  on_changed=None, on_person_replaced=None, on_open_actors=None,
                  on_bulk_action=None):
@@ -664,6 +678,9 @@ class HomeListView(QWidget):
         self._reordering = False
         self._width_user = False        # 用户是否手动拖过列宽（未拖过则不落盘，避免把默认/拉伸值当用户设置）
         self._split_restored = False
+        self._lmc_epoch = None          # v2.1.4：这份列表是按哪个「写纪元」读出来的
+        self._full_loading = False      # v2.2.2：后台全量读是否在跑
+        self._full_ready.connect(self._on_full_loaded)
         self._build()
 
     # ---------- 构建 ----------
@@ -808,8 +825,15 @@ class HomeListView(QWidget):
         self.status.setObjectName("HomeStatus")
         root.addWidget(self.status)
 
-        self._load()
+        # v2.2.2（0163 路线 2）：启动时只同步读 `_FAST_ROWS` 行（60ms），
+        # 全量交给 `QTimer.singleShot(0, …)` 之后的后台线程 —— 那时主窗已经上屏、
+        # 启动画面正在等封面预载入，主线程基本空闲，正好把 GIL 让给这次查询。
+        self._load(fast=True)
         self._restore_sort()      # 启动时恢复上次排序
+        # ⚠ 延迟 700ms 再起后台全量读：立刻起会和「主窗首次上屏」抢 GIL
+        #   （实测 `show()` 从 300ms 涨到 1000ms，白省）。700ms 后主线程基本只剩
+        #   启动画面的事件泵，把这个线程放进来才真的「不占启动时间」。
+        QTimer.singleShot(700, self._start_full_load)
 
     def _rebuild_headers(self):
         label_map = dict(cfg.HOME_COLUMNS)
@@ -959,7 +983,74 @@ class HomeListView(QWidget):
         finally:
             self._live_loading = False
 
-    def _load(self):
+    def on_reactivate(self):
+        """从别的页切回首页时被 `MainWindow.go()` 调用（v2.1.4）。
+
+        判据是数据库的**写纪元**：
+          · 没变（只是切了个页）→ 只重填视口，实测 ~3ms，肉眼无感；
+          · 变了（收藏 / 评分 / 标记播放 / 扫描写库）→ 真重读全库，约 600ms，
+            这时候慢是应该的（数据确实变了）。
+        不能反过来「一律不刷」：v1.33.x 就有过「改了收藏切回首页还显示旧星标」的反馈。
+        """
+        if db.media_epoch() == getattr(self, "_lmc_epoch", None):
+            self._apply_view()
+            return
+        self._load()
+
+    def _start_full_load(self):
+        """后台把全量列表读回来（v2.2.2）。**不阻塞主线程**，到位后再替换视图。
+
+        注意三点：
+        1. 线程里**不碰任何控件**，只查库；结果用信号投回主线程（Qt 的跨线程信号
+           会自动排队）。
+        2. 期间如果库被写过（扫描 / 收藏 / 评分 → `media_epoch` 变了），这一份结果
+           直接丢弃 —— 下次 `on_reactivate()` / `live_refresh()` 会按新数据重新读，
+           避免「旧快照盖掉新结果」。
+        3. 页面可能已经被销毁（换页 / 关窗）→ 回调里先验活。
+        """
+        if self._full_loading:
+            return
+        self._full_loading = True
+        epoch = self._lmc_epoch
+
+        def _work():
+            rows = None
+            try:
+                rows = db.search_media(limit=100000, light=True, top_only=True)
+            except Exception:
+                rows = None
+            try:
+                self._full_ready.emit(rows, epoch)
+            except RuntimeError:
+                pass                      # 页面已销毁
+
+        try:
+            threading.Thread(target=_work, name="lmc-home-full", daemon=True).start()
+        except Exception:
+            self._full_loading = False
+
+    def _on_full_loaded(self, rows, epoch):
+        """后台全量读完了：替换数据并按当前排序 / 筛选重画（只重画视口，几毫秒）。"""
+        self._full_loading = False
+        try:
+            self.objectName()
+        except RuntimeError:
+            return
+        if not rows:
+            return
+        if db.media_epoch() != epoch:
+            return                        # 期间库变过 → 交给下一次重读
+        if len(rows) <= len(self._media or []):
+            return
+        self._media = rows
+        self._lmc_epoch = epoch
+        self._view = self._filter_view(list(rows))
+        if getattr(self, "_sort_col", -1) is not None and self._sort_col >= 0:
+            self._restore_sort()
+        else:
+            self._apply_view()
+
+    def _load(self, fast=False):
         """读取列表数据。
 
         v1.14.0 海量数据优化：
@@ -971,7 +1062,12 @@ class HomeListView(QWidget):
         # v1.46.8：这条查询是**同步**取全库（4.8 万条约数秒），先点亮状态栏
         # （不确定态），配合 `_on_busy` 里的同步 repaint，朱红在阻塞开始前就画上去。
         _busy(-1, "载入列表")
-        self._media = db.search_media(limit=100000, light=True, top_only=True)
+        # v2.2.2：`fast=True` 只读首屏够用的那些行，剩下的由后台线程补（见 _start_full_load）
+        _limit = self._FAST_ROWS if fast else 100000
+        self._media = db.search_media(limit=_limit, light=True, top_only=True)
+        # v2.1.4：记下这份数据对应的写纪元 —— `on_reactivate()` 靠它判断「要不要重读」。
+        # 必须取在查询**之后**：查询期间的写入会被下一次比对捕获，不会漏。
+        self._lmc_epoch = db.media_epoch()
         # v2.0.7（反馈 3）：重载后仍要套用「搜索框 + 每列筛选」，否则扫描刷新一次筛选就没了
         self._view = self._filter_view(list(self._media))
         self._set_active_chip(None)      # v1.25.0（反馈 6）：回到全量列表 → 取消选中态

@@ -5,8 +5,10 @@ import re
 import json
 import math
 import html
+import sys                         # v2.1.8：样式自检日志要读 sys.frozen
 import time
 import base64                      # v1.33.1：联系图标 logo 以 base64 内联
+from collections import OrderedDict   # v2.1.2：图片缓存改 LRU（滚动卡顿）
 from datetime import datetime
 
 from PySide6.QtCore import (Qt, QThread, Signal, QTimer, QRect, QPoint, QSize, QRectF, QPointF,
@@ -20,7 +22,7 @@ from PySide6.QtWidgets import (
     QGridLayout, QFrame, QDialog, QTextBrowser, QFileDialog, QMessageBox,
     QStackedWidget, QSizePolicy, QSpacerItem, QMenu, QInputDialog, QApplication,
     QCheckBox, QProgressBar, QComboBox, QLayout, QButtonGroup,
-    QGraphicsDropShadowEffect, QDoubleSpinBox,
+    QGraphicsDropShadowEffect, QDoubleSpinBox, QAbstractScrollArea,
 )
 
 import database as db
@@ -40,10 +42,20 @@ import i18n                      # v1.32.0：界面语言（叶子模块，无�
 import glyphs                    # v2.0.1：QSS 用的 PNG 小图标（箭头 / 对勾），启动时现生成
 import uiwin                     # v2.0.12：顶层浮层（菜单/弹层）圆角外要真透明，否则一圈黑框
 import editfix                   # v2.0.14：输入框右键菜单走圆角壳 + 右侧清空小叉
-from ui_hero import HeroView, circle_pixmap, cover_pixmap, placeholder_pixmap, compact_button
+import update_check as upd       # v2.2.1（反馈 2）：「关于」页的版本检测（纯标准库 + 一个 Qt 信号）
+from ui_hero import (HeroView, circle_pixmap, cover_pixmap, placeholder_pixmap,
+                     compact_button, cover_async, avatar_async)
 import ui_hero as uhero            # v2.0.3（反馈 8）：卡片小字的身份配色与详情页共用真源
 from ui_home import HomeListView
-from ui_settings import SettingsDialog, LibraryEditDialog
+# ★ v2.2.2（0163 路线 2）：`ui_settings` **不再在启动时导入**。
+#   实测它 410ms（整个 import 链里最贵的一个 —— 它会连带拉起 scraper /
+#   browser_session / duplicates / insight），而主窗只有「工具」「新建/编辑媒体库」
+#   才用得到它。启动路径上白等 410ms 毫无意义（用户反馈「优化启动时间」）。
+#   改成第一次用到时导入，`main.py` 另在启动完成后用后台线程预热一份。
+def _ui_settings():
+    """懒取设置窗的两个类。第一次调用会付 410ms 导入成本（之后走 sys.modules）。"""
+    from ui_settings import SettingsDialog as _SD, LibraryEditDialog as _LED
+    return _SD, _LED
 
 STYLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "style.qss")
 # v1.25.0（反馈 5）：当前「高亮色」的 RGB。由 render_style() 在每次重载样式表时刷新，
@@ -571,6 +583,27 @@ def render_style(appearance: dict = None) -> str:
 
 def load_style(app, appearance: dict = None):
     app.setStyleSheet(render_style(appearance))
+    # v2.1.8（反馈 2）：**启动自检**一行日志。
+    # 用户反复反馈「打包前正常、打包后有问题」—— 而症状（圆角外一圈黑、1px 描边变粗）
+    # 高度指向「真机 DPR / 样式没读到 / 主题令牌没替换」这三类**环境差异**。
+    # 这几个量在离屏冒烟里永远是 1 的整数倍、永远读得到文件，唯真机 exe 才可能不同，
+    # 所以只能让 exe 自己把它写进 app.log，跟用户的一帧截图对齐看。
+    try:
+        scr = app.primaryScreen()
+        qss = app.styleSheet()
+        applog.log("样式自检 frozen=%s dpr=%.3f screen=%dx%d logical=%s qss=%d "
+                   "popupRule=%s rgbaLeft=%d"
+                   % (bool(getattr(sys, "frozen", False)),
+                      float(scr.devicePixelRatio()) if scr else 0.0,
+                      scr.geometry().width() if scr else 0,
+                      scr.geometry().height() if scr else 0,
+                      scr.availableGeometry().size().toTuple() if scr else (),
+                      len(qss),
+                      "QComboBox QAbstractItemView" in qss,
+                      qss.count("__ACCENT__") + qss.count("__VEIL__")
+                      + qss.count("__PANEL__") + qss.count("__DLG__")))
+    except Exception as e:
+        applog.log("样式自检失败：%s" % e, "warning")
     # v2.0.14：输入框的收尾（右键菜单换圆角壳、右侧清空小叉）挂在这里是因为
     # **所有入口**（main.py / 工具窗 / dev 下几十个出图脚本）都会先调它 ——
     # 挂到 main.py 就只覆盖正式启动那条路，冒烟与真机验的不是同一套行为。
@@ -579,6 +612,14 @@ def load_style(app, appearance: dict = None):
         editfix.install(app)
     except Exception as e:
         applog.log("输入框收尾安装失败：%s" % e, "warning")
+    # v2.1.6（反馈 1）：下拉弹层圆角外那圈纯黑 —— 弹层是 Qt 内部的顶层 Popup，
+    # 只能靠 app 级过滤器在 combo 首次 Show 时补 WA_TranslucentBackground。
+    # 挂在 load_style 里的理由同 editfix：所有入口（正式启动 / 工具窗 / 出图脚本）都会走它。
+    try:
+        import uiwin
+        uiwin.install(app)
+    except Exception as e:
+        applog.log("下拉弹层圆角安装失败：%s" % e, "warning")
 
 
 # ---------- 删除媒体库确认对话框 ----------
@@ -656,36 +697,155 @@ def _pix(path, w, h):
 
 # ---------- 图像缓存（v1.14.0） ----------
 # 海报不再是「建卡时现读磁盘 + 缩放」：滚动/重绘同一张卡时直接命中缓存。
-# 上限内用简单淘汰（超限整体清空），避免无界增长吃内存。
-_COVER_CACHE = {}
+# v2.1.2（反馈 30-2）：**淘汰策略由「超限整体清空」改为 LRU**。
+# 老写法 `_COVER_CACHE.clear()` 在滚过 800 张之后会周期性把缓存归零，下一次换窗
+# （一屏 48 张卡）**全部未命中** → 48 张海报重新读盘+解码。库里海报多在网络盘
+# （本机实测单张 10~45ms），这一下就是 **0.5~1s 的整屏冻结**，正是用户说的
+# 「滚动过快的时候有时候页面会来回跳」（卡住期间滚动量继续累积，恢复后一次跳一大段）。
+# 换成 LRU 后缓存稳定在 _COVER_CACHE_MAX 张，滚动经过的图始终在。
+_COVER_CACHE = OrderedDict()
 _COVER_CACHE_MAX = 800
-_AVATAR_CACHE = {}
+_AVATAR_CACHE = OrderedDict()
 _AVATAR_CACHE_MAX = 800
+
+
+def _cover_cached(path, w, h):
+    """**只查缓存**，绝不读盘（v2.1.3）。未命中返回 None。
+
+    卡片建骨架时必须走这条：未命中就贴占位图 + 投一个异步请求，
+    主线程一秒都不等网络盘。
+    """
+    if not path:
+        return None
+    key = (path, w, h)
+    pm = _COVER_CACHE.get(key)
+    if pm is not None:
+        try:
+            _COVER_CACHE.move_to_end(key)      # 命中即「最近使用」
+        except KeyError:
+            pass
+    return pm
+
+
+def _cover_store(path, w, h, pm):
+    if not path or pm is None or pm.isNull():
+        return
+    _COVER_CACHE[(path, w, h)] = pm
+    while len(_COVER_CACHE) > _COVER_CACHE_MAX:
+        _COVER_CACHE.popitem(last=False)       # 淘汰最久未用
+
+
+def _cover_async_into(label, path, w, h, token=None):
+    """卡片用：后台解码 → 回到主线程贴到 `label` 上（控件已销毁则静默丢弃）。
+
+    v2.1.6（卡片控件池）：新增 `token`。卡片被**复用**给另一部片子后，上一部片子
+    的异步解码可能才刚回来 —— 不校验就会把旧封面贴到新内容上（串味）。
+    调用方把「这一格现在是谁」写进 label 的 `coverToken` 属性，回调对不上就丢弃。
+    """
+
+    def _done(pm, _lb=label, _p=path, _tk=token):
+        # v2.1.9（反馈 2）：**先入缓存**，再判「控件还活着 / 是否换过人」。
+        #   原来这两个判断在前，卡片一旦被回收复用（控件池）或已经 deleteLater，
+        #   好不容易解出来的图就被丢掉 —— 下次进页面还得重新读网络盘。
+        #   现在无论本卡还用不用得上，图都留在 `_COVER_CACHE` 里。
+        if pm is None or pm.isNull():
+            return                          # 读不到就保持占位图
+        _cover_store(_p, w, h, pm)
+        try:
+            if not _qt_alive(_lb):
+                return
+            if _tk is not None and _lb.property("coverToken") != _tk:
+                return                          # 卡片已经换人了，这张图过期
+            _lb.setPixmap(pm)
+        except RuntimeError:
+            return
+
+    try:
+        cover_async((path, w, h), path, w, h, _done)
+    except Exception:
+        pass
+
+
+def _folder_fetch_cover(path, w, h, on_ready):
+    """文件夹拼贴用：**只把结果写进缓存**，然后让卡片自己重拼一次。
+
+    不能复用 `_cover_async_into`：那会把单张图直接贴到控件上，把拼贴画面覆盖掉。
+    """
+    def _done(pm, _p=path):
+        if pm is None or pm.isNull():
+            return
+        _cover_store(_p, w, h, pm)
+        try:
+            on_ready()
+        except RuntimeError:
+            return
+
+    try:
+        cover_async((path, w, h), path, w, h, _done)
+    except Exception:
+        pass
+
+
+def _avatar_cached(path, size):
+    if not path:
+        return None
+    key = (path, size)
+    pm = _AVATAR_CACHE.get(key)
+    if pm is not None:
+        try:
+            _AVATAR_CACHE.move_to_end(key)
+        except KeyError:
+            pass
+    return pm
+
+
+def _avatar_store(path, size, pm):
+    if not path or pm is None or pm.isNull():
+        return
+    _AVATAR_CACHE[(path, size)] = pm
+    while len(_AVATAR_CACHE) > _AVATAR_CACHE_MAX:
+        _AVATAR_CACHE.popitem(last=False)
+
+
+def _avatar_async_into(label, path, size):
+    """演员卡用：后台画圆头像 → 回主线程贴。"""
+
+    def _done(pm, _lb=label, _p=path):
+        try:
+            if not _qt_alive(_lb):
+                return
+            if pm is None or pm.isNull():
+                return
+            _lb.setPixmap(pm)
+        except RuntimeError:
+            return
+        _avatar_store(_p, size, pm)
+
+    try:
+        avatar_async((path, size), path, size, _done)
+    except Exception:
+        pass
 
 
 def _cached_cover(path, w, h):
     if not path:
         return QPixmap()
-    key = (path, w, h)
-    pm = _COVER_CACHE.get(key)
-    if pm is None:
-        pm = cover_pixmap(path, w, h)
-        if len(_COVER_CACHE) >= _COVER_CACHE_MAX:
-            _COVER_CACHE.clear()
-        _COVER_CACHE[key] = pm
+    pm = _cover_cached(path, w, h)
+    if pm is not None:
+        return pm
+    pm = cover_pixmap(path, w, h)
+    _cover_store(path, w, h, pm)
     return pm
 
 
 def _cached_avatar(path, size):
     if not path:
         return None
-    key = (path, size)
-    pm = _AVATAR_CACHE.get(key)
-    if pm is None:
-        pm = circle_pixmap(path, size)
-        if len(_AVATAR_CACHE) >= _AVATAR_CACHE_MAX:
-            _AVATAR_CACHE.clear()
-        _AVATAR_CACHE[key] = pm
+    pm = _avatar_cached(path, size)
+    if pm is not None:
+        return pm
+    pm = circle_pixmap(path, size)
+    _avatar_store(path, size, pm)
     return pm
 
 
@@ -1146,11 +1306,24 @@ class LazyGrid(QWidget):
     # 6 列 = 6×236 + 5×12 = 1476，留有余量，不会把最后一列挤出可视区。
     COLS_BY_KIND = {"media": 8, "actor": 6, "folder": 6}
 
+    # v2.1.4（压测）：窗口外**保留**多少行活卡不销毁（详见 `_render` 里的注释）。
+    # 0 = 旧行为（窗口外立即 deleteLater）。3 行 ≈ 24 张卡。
+    # ⚠ 只对「来回滚」有效（往下滚时新进入的行本来就必须新建，实测每步仍是 9 张）；
+    #   对单向滚动零收益，但成本只是 3 行卡的内存，且能明显减少来回时的删除/重建抖动。
+    _KEEP_ROWS = 3
+
     refresh_requested = Signal()      # v1.16.0：随机排序下点「刷新一下」
 
     def __init__(self, fetch, make_card, total, kind="media", batch=60, unit="部",
-                 refreshable=False, parent=None, virtual=False, count_fn=None):
+                 refreshable=False, parent=None, virtual=False, count_fn=None,
+                 spread=True):
         super().__init__(parent)
+        # v2.2.1（反馈 1）：`spread=False` = **不把卡片拉开铺满整行**。
+        # 定宽卡片（FolderCard 是 setFixedSize(176, …)）在铺满模式下，列会被
+        # 拉成 `可用宽/列数`：1920 窗口、6 列时卡片间距被测出 **87px**，而「文件夹」
+        # 页（FlowLayout，spacing=14）是紧凑 14px —— 两页观感完全不像同一种东西。
+        # 合集页用它，换来「列数按宽度算 + 左对齐 + 间距恒定 12」。
+        self._spread = bool(spread)
         self._fetch = fetch                 # (offset, limit) -> list
         self._make = make_card              # item -> QWidget
         self._total = max(0, int(total))
@@ -1173,12 +1346,56 @@ class LazyGrid(QWidget):
         # 滚动/跳转时按需换窗口。`virtual=False` 时行为与旧版完全一致（增量建卡）。
         self._virtual = bool(virtual) and self._total > 0
         self._row_h = 0
+        # v2.1.2（反馈 30-2）：3 → 2。窗口高 = 可视行 + 2×overscan，一下降 2 行 ≈
+        # 18 张卡；滚动时「新建卡数」直接少两成，而 2 行 ≈ 700px 的预渲染余量
+        # 对滚轮（每格 60px）完全够用，不会出现拖白。
         self._overscan = 3
         self._window = (-1, -1)
         self._win_key = None
         self._viewport = None
         self._built = []
         self._cards = {}      # 虚拟化：index -> 卡片控件（绝对定位）
+        # v2.1.6（需求 3）：**卡片控件池**。滚出窗口的卡不再 `deleteLater()`，
+        # 而是 hide 后留在这里，下一格直接 `bind()` 换内容复用 ——
+        # 省掉 `QWidget()` 构造 + QSS polish（实测 0.78ms/张，一屏 45 张 ≈ 160ms）。
+        # 上限约一屏：池子比窗口还大只是白占内存。
+        self._pool = []
+        self._POOL_MAX = 56
+        self._pool_hit = 0            # 复用次数（调试/冒烟用）
+        self._pool_new = 0            # 新建次数
+        # v2.1.2（反馈 30-1）：切页返回要回到原位置 —— 由页面把目标偏移塞进来，
+        # 首次 `_render` 用它代替滚动条的当前值，并把滚动条同步过去。
+        self._restore_value = None
+        self._restore_tries = 0
+        # v2.1.7：恢复循环是否**已经把位置真正放到位**（`value == want`）。
+        # 判「用户是不是自己滚走了」必须依赖它：首次进页 range 还小，`setValue(want)`
+        # 会被 `maximum` 夹住，此时 value 偏离 want 是正常的，不能当成用户操作。
+        self._restore_landed = False
+        # v2.1.6：用户一旦自己滚了滚轮，恢复循环必须**立刻放手**。
+        # v2.1.2 的 `_restore_step` 是 25ms × 10 的同步抢位：切回页面后 250ms 内
+        # 用户再滚一下，就会被这十次 `setValue(want)` 拉回旧位置 —— 这正是
+        # 「向下滚了一下又弹回去」的观感来源。有这个标志就能做到「手一动就交权」。
+        self._user_scrolled = False
+        # v2.1.2（反馈 30-2）：单次 _render 最多新建多少张卡；剩下的留到下一轮
+        # 事件循环（见 `_need_more`）。一张卡要读一张海报（网络盘实测 1~45ms），
+        # 一口气建 48 张就是 0.1~1s 的整段卡死 —— 分轮建完，滚动不再「一顿一跳」。
+        # ⚠ v2.1.3：**这张预算表是「来回跳」的真正推手，已废**。海报改成后台解码后
+        # 建一张卡只要 0.3ms，分轮唯一的后果是「可见行没建完就返回」= 整行空洞。
+        # 现在一轮填满整个窗口，`_BUILD_BUDGET` 只留作病态窗口（超高分辨率）的兜底。
+        self._BUILD_BUDGET = 400
+        self._need_more = False
+        self._last_ms = 0.0
+        # v2.1.3：取数缓冲 —— 一次多查「窗口 ± 8 行」，滚动一小步就免掉一次 SQL。
+        self._buf = None
+        self._buf_lo = 0
+        self._buf_hi = -1
+        self._BUF_PAD_ROWS = 8
+        # v2.1.2：快滚降载 —— 慢盘时只建可视行，`_want_full` 由「滚动停下」的
+        # 空闲定时器置真，那一轮才把 overscan 行补上。
+        self._want_full = False
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.timeout.connect(self._fill_pad)
         self._body_w = 0
         self._card_h = 0
         self._card_w = 0
@@ -1195,7 +1412,9 @@ class LazyGrid(QWidget):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(8)
 
-        self.head = QWidget()
+        # ⚠ **必须带 parent**（v2.1.8 修）：`self.head` 随后要 `setVisible(False)`，
+        #   若无父控件地建出来，任何一次 `setVisible(True)` 都会把它变成**顶层窗口**。
+        self.head = QWidget(self)
         hl = QHBoxLayout(self.head)
         hl.setContentsMargins(0, 0, 0, 0)
         hl.setSpacing(10)
@@ -1320,7 +1539,17 @@ class LazyGrid(QWidget):
                 w.deleteLater()
             except RuntimeError:
                 pass
+        # v2.1.6：池里的卡也必须清 —— 它们绑着旧数据，而这次是「内容变了」
+        # （扫描刷新 / 改了内容卡片开关），留着只会让 `bind()` 全部失败后重建。
+        for w in list(getattr(self, "_pool", [])):
+            try:
+                w.setParent(None)
+                w.deleteLater()
+            except RuntimeError:
+                pass
+        self._pool = []
         self._cards = {}
+        self._drop_buf()              # v2.1.3：内容变了，缓冲必须作废
         self._win_key = None          # 拆掉判重键 → 下次 _render 必重建
         try:
             self._render()
@@ -1381,9 +1610,45 @@ class LazyGrid(QWidget):
             return
 
     def _on_scroll(self, value):
+        if os.environ.get("LMC_DEBUG_SCROLL"):
+            # 排查「向下滚会回退」用（`set LMC_DEBUG_SCROLL=1`）：每来一次 valueChanged
+            # 就记下 value / 滚动条上限 / body 高度 / 当前渲染窗口 ——
+            # 「上限变小」= range 被压缩导致夹取，「value 变小但没有 SCROLL set」= 用户操作，
+            # 有 `SCROLL set` 紧跟其后 = 程序把位置抢回去了。
+            # ★ v2.1.6：再补「变化量 + 调用栈」。`setValue` 是**同步**发 valueChanged 的，
+            #   所以回退发生时栈顶一定带着真凶（`_restore_step` / `_render` / Qt 内部夹取），
+            #   比事后猜「是不是竞态」可靠得多。只在回退或大跳变时才打栈，避免刷屏。
+            try:
+                _sb = self._scrollbar
+                _prev = getattr(self, "_dbg_prev_v", None)
+                self._dbg_prev_v = value
+                _d = (value - _prev) if _prev is not None else 0
+                _extra = ""
+                if _prev is None or _d < 0 or abs(_d) >= 300:
+                    try:
+                        import traceback
+                        _st = [f.name for f in traceback.extract_stack()[-8:-1]]
+                        _extra = " d=%s stack=%s" % (_d, ">".join(_st))
+                    except Exception:
+                        _extra = " d=%s" % _d
+                applog.log("SCROLL on v=%s max=%s body=%s win=%s rl=%s rv=%s t=%.3f%s"
+                           % (value,
+                              _sb.maximum() if _qt_alive(self, _sb) else -1,
+                              self._body.height() if _qt_alive(self, self._body) else -1,
+                              getattr(self, "_window", None),
+                              getattr(self, "_restore_left", 0),
+                              getattr(self, "_restore_value", None),
+                              time.monotonic(), _extra))
+            except Exception:
+                pass
         if self._virtual:
             if not self._scroll_timer.isActive():
-                self._scroll_timer.start()
+                # v2.1.2（反馈 30-2）：**自适应节流**。上一轮渲染若花了 60ms，
+                # 16ms 后就把下一轮排进来也只会让它排队积压，越滚越迟钝；这里按
+                # 上一轮实测耗时放大间隔（上限 50ms）。
+                # ⚠ 上限别给太大：拖滚动条到某个位置后要 ≤50ms 就出画面，否则像卡住。
+                ms = float(getattr(self, "_last_ms", 0.0))
+                self._scroll_timer.start(16 if ms < 24 else min(50, int(ms)))
             return
         if self._loaded >= self._total:
             return
@@ -1392,6 +1657,120 @@ class LazyGrid(QWidget):
             return
         if value >= sb.maximum() - 240:
             self._pump()
+
+    def _fill_pad(self):
+        """v2.1.2（反馈 30-2）：滚动停下 250ms 后，把快滚时省掉的 overscan 行补上。
+
+        快滚期间只建可视行；用户一停手就补预取，等到真正继续滚时目标行已在。
+        """
+        if not self._virtual:
+            return
+        self._want_full = True
+        self._win_key = None           # 强制重算一遍（要建的是「全网窗口」）
+        try:
+            self._render()
+        except Exception:
+            pass
+
+    def scroll_to(self, value):
+        """v2.1.2（反馈 30-1）：请求恢复滚动位置（切页返回时用）。
+
+        为什么不能由页面直接 `scrollbar.setValue(v)`：`_page()` 刚建好时布局还没跑过，
+        滚动条的 `maximum` 还是 0 —— `setValue(3000)` 会被静默夹成 0，位置就丢了。
+        所以这里分两件事：
+          · `_restore_value` 交给 `_render` 算窗口（卡片一次就位，不闪）；
+          · `_restore_step` 在 ~250ms 内反复 `setValue`，等布局把 range 撑开后就落住。
+        到期即**交还控制权**（清空 `_restore_value`），之后完全跟随真实滚动条，
+        绝不会因为一次恢复而把用户的滚动「粘住」。
+        """
+        try:
+            self._restore_value = max(0, int(value))
+        except Exception:
+            self._restore_value = None
+            return
+        self._user_scrolled = False         # v2.1.6：新一轮恢复重新获得掌控权
+        self._restore_landed = False        # v2.1.7：本轮还没落到位
+        self._restore_left = 10             # ≈ 10 × 25ms = 250ms
+        QTimer.singleShot(0, self._restore_step)
+
+    def _release_restore(self):
+        """v2.1.7：立刻放弃位置恢复，把控制权还给用户/真实滚动条。
+
+        三处触发（用户滚轮 / 位置被改走 / 次数用尽）共用同一收尾，避免三份
+        各写一半 —— 少清一个 `_restore_value` 就会在下一次 `_render` 里继续
+        按旧偏移算窗口（卡片整块错位，看起来还是「跳」）。
+        """
+        self._restore_value = None
+        self._restore_left = 0
+        self._restore_landed = False
+        try:
+            self._win_key = None
+            self._render()
+        except Exception:
+            pass
+
+    def _restore_step(self):
+        v = getattr(self, "_restore_value", None)
+        if v is None:
+            return
+        # v2.1.6：用户已经自己滚了 → 立刻交权，绝不把他拉回旧位置。
+        # 这是「滚一下又弹回去」的直接成因：恢复循环要跑 250ms，
+        # 用户在这段窗口里滚动，下一次 `setValue(want)` 就把位置抢走了。
+        if getattr(self, "_user_scrolled", False):
+            self._release_restore()
+            return
+        sb = self._scrollbar
+        if sb is not None and _qt_alive(self, sb):
+            want = int(v)
+            try:
+                cur = int(sb.value())
+                maxv = int(sb.maximum())
+            except RuntimeError:
+                cur, maxv = want, want
+            # ★ v2.1.7（反馈 39-2 / 40-2）：**「快滚回退」的真正病灶就在这里**。
+            # `_user_scrolled` 只有 `LazyGrid.wheelEvent` 会置位，但真机上有两条
+            # 完全不经过它的路径照样能改 value：
+            #   ① 滚轮事件被直接投递给视口（`QApplication.sendEvent(vp, ev)`——探针
+            #      就是这么注入的；Qt 也不会把它再冒泡回 `wheelEvent`）；
+            #   ② 用户直接拖滚动条滑块，或触摸板惯性滚动。
+            # 于是这个 250ms 的循环继续 `setValue(want)`，把刚滚出去的 3840 硬拽回
+            # 3600 —— 观感就是「滚快了页面往回跳」。这里不再只信标志位，直接看事实：
+            # **已经落到位过（`_restore_landed`）却被改走了** → 只可能是用户，立刻交权。
+            # ⚠ 必须先判 landed：首次进页 range 还是 0，`setValue` 被夹住，此时
+            #   偏差是正常的，误交权会把「位置记忆」彻底废掉。
+            if (self._restore_landed and maxv >= want
+                    and abs(cur - want) > 1):
+                self._release_restore()
+                return
+            try:
+                sb.setValue(want)
+            except RuntimeError:
+                pass
+            try:
+                self._restore_landed = abs(int(sb.value()) - want) <= 1
+            except RuntimeError:
+                pass
+        if os.environ.get("LMC_DEBUG_SCROLL"):
+            try:
+                applog.log("SCROLL set want=%s now=%s max=%s left=%s t=%.3f"
+                           % (v, sb.value() if _qt_alive(self, sb) else -1,
+                              sb.maximum() if _qt_alive(self, sb) else -1,
+                              getattr(self, "_restore_left", 0),
+                              time.monotonic()))
+            except Exception:
+                pass
+        self._restore_left = int(getattr(self, "_restore_left", 0)) - 1
+        if self._restore_left <= 0:
+            self._restore_value = None      # 交还控制权
+            self._restore_landed = False
+            # 最后一遍：窗口可能是在「布局还没定型」时算的，按最终位置重画一次
+            try:
+                self._win_key = None
+                self._render()
+            except Exception:
+                pass
+            return
+        QTimer.singleShot(25, self._restore_step)
 
     def mark_toolbar_placed(self):
         """v1.21.1（反馈 3）：页面工具行已接管 more_btn/refresh_btn，解除浮动窗门闩。
@@ -1447,6 +1826,7 @@ class LazyGrid(QWidget):
                 w.setParent(None)
                 w.deleteLater()
         self._built = []
+        self._drop_buf()
 
     def _safe_fetch(self, off, lim):
         try:
@@ -1455,6 +1835,37 @@ class LazyGrid(QWidget):
             self._error = f"{type(e).__name__}: {e}"
             applog.log(f"读取列表失败：{self._error}", "error")
             return []
+
+    def _drop_buf(self):
+        """丢掉取数缓冲（内容可能变了：扫描刷新 / 重建卡片）。"""
+        self._buf = None
+        self._buf_lo = 0
+        self._buf_hi = -1
+
+    def _items_for(self, r0, r1, cols):
+        """取 [r0*cols, (r1+1)*cols) 这一段的条目，**优先命中取数缓冲**。
+
+        v2.1.3：原来每换一次窗口就同步查一次库（真机实测 21ms，占一轮渲染的六成）。
+        滚动一小步只要新建一行卡，却每次都要付这 21ms，节流间隔被顶到 35ms 以上，
+        滚轮量越积越多 —— 用户看到的就是「卡一下、猛跳一段」。
+        现在一次多查「窗口 ± 8 行」压进缓冲，连续滚动基本零查询，一轮渲染压到 ~8ms。
+        """
+        lo = max(0, int(r0) * int(cols))
+        hi = min(self._total, (int(r1) + 1) * int(cols))
+        if hi <= lo:
+            return []
+        if self._buf is not None and lo >= self._buf_lo and hi <= self._buf_hi:
+            buf = self._buf
+            return [buf[i] for i in range(lo, hi) if i in buf]
+        pad = max(int(cols), int(cols) * int(self._BUF_PAD_ROWS))
+        flo = max(0, lo - pad)
+        fhi = min(self._total, hi + pad)
+        rows = self._safe_fetch(flo, max(0, fhi - flo))
+        self._buf = {flo + k: it for k, it in enumerate(rows)}
+        self._buf_lo = flo
+        self._buf_hi = flo + len(rows)
+        buf = self._buf
+        return [buf[i] for i in range(lo, min(hi, self._buf_hi)) if i in buf]
 
     def _render(self):
         """只渲染「可视区 ± overscan 行」——**绝对定位 + 增量换卡**（v1.46.1）。
@@ -1487,7 +1898,12 @@ class LazyGrid(QWidget):
         if vp is not None and not _qt_alive(self, vp):
             return
         vh = max(120, int(getattr(vp, "height", lambda: 700)()) if vp is not None else 700)
-        y = int(sb.value()) if sb is not None else 0
+        # v2.1.2（反馈 30-1）：位置恢复优先 —— 页面刚建好时滚动条还是 0，
+        # 用 `_restore_value` 代替它算窗口，卡片一次就位，_flush_restore 再同步滚动条。
+        if self._restore_value is not None:
+            y = max(0, int(self._restore_value))
+        else:
+            y = int(sb.value()) if sb is not None else 0
         if self._row_h <= 0:
             rows = self._safe_fetch(0, 1)
             if not rows:
@@ -1530,7 +1946,9 @@ class LazyGrid(QWidget):
         # 只有「条目足够排满一整行」时才把卡片/间距拉开铺满整行。
         # 条目太少时（如只有 3 张卡）硬铺满会让卡片被拉开到 1/3 屏一格，观感像散了架
         # —— 这种情况下保持常规间距、从左边排起（右侧空白是"东西本来就少"的正常表现）。
-        stretch = self._total >= cols_fit
+        # v2.2.1：`spread=False` 的网格（合集）**永远**走这条分支 —— 定宽卡片铺满
+        # 只会把列间距拉到 87px（见 `__init__` 里的量测），与「文件夹」页的 14px 判若两页。
+        stretch = (self._total >= cols_fit) and bool(getattr(self, "_spread", True))
         if stretch:
             # 均分：pitch = 每列占的横向格宽；卡片在格内居中，剩余给列间距。
             pitch = width / float(cols)
@@ -1547,26 +1965,43 @@ class LazyGrid(QWidget):
         total_rows = max(1, (self._total + cols - 1) // cols)
         r0 = max(0, y // rh - self._overscan)
         r1 = min(total_rows - 1, (y + vh) // rh + self._overscan)
+        # 真正落在视口里的行（不含 overscan）
+        vis0 = max(r0, min(r1, y // rh))
+        vis1 = max(vis0, min(r1, (y + vh) // rh))
+
+        # v2.1.2（反馈 30-2）：**快滚降载**。上一次渲染超过 40ms（网络盘 / 慢盘读海报
+        # 就是这个量级）时，这一轮只建可视行，overscan 行交给「滚动停下 250ms」后的
+        # 补建。理由是滚动途中预取行大概率直接被跳过 —— 建了等于白建，而每张卡都要
+        # 读一次海报。实测（1500 张真实海报 / 网络盘）：可视 5 行 vs 全网 9 行，
+        # 单次滚动少建四成卡，卡顿总额同步下降。
+        # ⚠ v2.1.3：**这一条本身就是「整行空洞」的来源**，已停用。降载期间 overscan
+        # 行不建卡，而滚动一步之后那一行就变成可视行 —— 在下一轮 `_render` 建好之前
+        # 它是一整条纯空带；上一版的渲染又要 700~1200ms，用户看到的就是那一秒的洞。
+        # 海报改后台解码后建一张卡 0.3ms，「省着建」省不到什么，反而制造空洞。
+        # 留着这句赋值只为让调试日志里的 skip 字段仍有意义（恒 False）。
+        skip_pad = False
 
         # 判重键必须包含「行窗口 + 列数 + 卡片宽 + 可用宽」：任何一项变化都要重排，
         # 否则窗口拉宽后卡片还停在旧列位。
+        # ⚠ 键里用**全网窗口**（r0/r1）而不是「本轮实际要建的范围」：降载与补建
+        # 之间只差「建不建预取行」，窗口本身没变，键变了会白重排一次。
         _key = (r0, r1, cols, width, cell_w)
-        if _key == getattr(self, "_win_key", None) and self._cards:
+        # v2.1.2（反馈 30-2）：`_need_more` 为真时**不能**提前返回 —— 上一轮被建卡
+        # 预算推迟的卡还没补上，必须再来一轮，否则那几格永远是空的。
+        if _key == getattr(self, "_win_key", None) and self._cards and not self._need_more:
             return
+        if _key != getattr(self, "_win_key", None):
+            self._need_more = False
         self._win_key = _key
         self._window = (r0, r1)
 
+        t_start = time.monotonic()
         try:
             self._body.setFixedSize(width, total_rows * rh)
         except RuntimeError:
             return
-
-        want = []
-        for row in range(r0, r1 + 1):
-            base = row * cols
-            if base >= self._total:
-                break
-            want.append((row, base, min(cols, self._total - base)))
+        # body 尺寸刚定下来，滚动条 range 可能还是旧值 —— 位置落位由 `_restore_step`
+        # 的定时器负责（见 scroll_to），这里不重复做。
 
         # v1.46.8（反馈）：滚动换窗也要点亮状态栏进度条（文案「缓存中」）。
         # 原来只有「首屏首次建卡」会 set_busy(-1)，之后无论滚到哪都不再上报 →
@@ -1575,62 +2010,259 @@ class LazyGrid(QWidget):
         # 等建完卡再点亮的话，慢查询期间进度条还是空的。
         _old_idx = set(self._cards)
         set_busy(-1, "载入中" if not _old_idx else "缓存中")
-        rows = self._safe_fetch(r0 * cols, (r1 - r0 + 1) * cols)
-        made = {}
+        rows = self._items_for(r0, r1, cols)
+        cells = []                       # (row, c, idx, item)
         i = 0
-        for row, base, n in want:
+        for row in range(r0, r1 + 1):
+            base = row * cols
+            if base >= self._total:
+                break
+            n = min(cols, self._total - base)
             for c in range(n):
                 if i >= len(rows):
                     break
-                idx = base + c
-                if idx in self._cards:
-                    made[idx] = self._cards[idx]
-                else:
-                    try:
-                        w = self._make(rows[i])
-                    except Exception as e:
-                        # v1.46.2：建卡失败也要留下**等高占位**，否则该格子是一个洞
-                        # （用户截图里行与行之间那道"间隙"就是这种洞 + 被裁的高度）
-                        applog.log(f"建卡失败 idx={idx}: {e}", "error")
-                        w = QFrame()
-                        w.setObjectName("CardPlaceholder")
-                    w.setParent(self._body)
-                    made[idx] = w
+                cells.append((row, c, base + c, rows[i]))
                 i += 1
-        for row, base, n in want:
-            for c in range(n):
-                idx = base + c
-                w = made.get(idx)
-                if w is not None:
-                    try:
-                        h = w.height() or (rh - 12)
-                        # 高度用于实测行高时可能偏小（还没应用固定尺寸），兜底取 rh-12
-                        if h < 20:
-                            h = rh - 12
-                        # 横向：第 c 列占据 [c*pitch, (c+1)*pitch)，卡片在格内居中 →
-                        # 左侧零留白、右侧零留白，且列间距随窗口宽度连续变化。
-                        x = int(round(c * pitch + (pitch - cell_w) / 2.0))
-                        # ⚠ 必须用**绝对行坐标** row*rh：`_body` 有整个列表那么高，
-                        # 滚动条滚的是整页；若按 (row-r0) 摆，卡片会全堆在 body 顶部，
-                        # 滚到中间就是一片空白（用户截图的「间隙 / 消失」正是这个）。
-                        w.setGeometry(x, row * rh, cell_w, h)
-                        w.show()
-                    except RuntimeError:
-                        pass
-        for idx, w in list(self._cards.items()):
-            if idx not in made:
+
+        # v2.1.2：建卡顺序 = **可视行优先**（自上而下）→ 下方 overscan → 上方 overscan。
+        # 为什么要排：一次 `_render` 只肯建 `budget` 张卡，被推迟的卡必须落在
+        # 视口之外，否则用户会看到「上半屏空着」。窗口正常滚动时新增只有一行，
+        # 根本用不到预算，排序也不花什么时间。
+        def _rank(cell):
+            row = cell[0]
+            if vis0 <= row <= vis1:
+                return (0, row)
+            if row > vis1:
+                return (1, row)
+            return (2, -row)
+
+        # v2.1.2：预算按「一整行」取整 —— 一行是可视上最小的完整单位，按行补给
+        # 不会出现「半行占着、另一半空着」的割裂感；`_BUILD_BUDGET` 只作硬上限。
+        # v2.1.3：**预算必须 ≥ 本轮要建的全部格子**。原来 `max(4, min(16, cols))`
+        # = 一行的量，而可视区有 3 行：第 1 轮只建出最上面一行，下面两行是空的，
+        # 剩下的靠 `_need_more` 连着几轮补 —— 每轮还要重查一次库。截图里
+        # 「只填了 2 行 + 一整行高的空洞」就是这几轮的中间态。海报后台化之后
+        # 建一张骨架卡 ≈ 0.3ms，整窗（45 张）也就十几毫秒，没有分轮的理由。
+        budget = max(4, min(int(getattr(self, "_BUILD_BUDGET", 400)), len(cells)))
+        ordered = sorted(cells, key=_rank) if len(cells) > budget else cells
+
+        made = {}
+        todo = []
+        for row, c, idx, item in ordered:
+            w = self._cards.get(idx)
+            if w is not None:
+                made[idx] = w          # 已有就复用（**降载也绝不删已有**，见下）
+                continue
+            if skip_pad and not (vis0 <= row <= vis1):
+                # 快滚降载：预取行这一轮**不新建**。只跳过新建，不删已有 ——
+                # 否则「可视窗口 / 全网窗口」来回切会把同一张卡反复删了重建
+                # （实测这样反而多建 5 倍卡，越降越卡）。
+                continue
+            todo.append((row, c, idx, item))
+
+        built = 0
+        for row, c, idx, item in todo:
+            if built >= budget:
+                break                  # 剩下的由 `_need_more` 在下一轮补
+            built += 1
+            # v2.1.6：先试控件池 —— 拿一张滚出窗口的旧卡，bind() 就地换内容。
+            # bind() 返回 False（卡高不同 / 卡片已失效）就回池继续找下一张。
+            w = None
+            while self._pool:
+                cand = self._pool.pop()
                 try:
-                    w.hide()
-                    w.deleteLater()
+                    if cand.bind(item):
+                        w = cand
+                        self._pool_hit += 1
+                        break
+                except (AttributeError, RuntimeError):
+                    pass
+                # 承接不了：这张卡已经被 hide 且脱离了 _cards，直接回收掉
+                try:
+                    cand.setParent(None)
+                    cand.deleteLater()
                 except RuntimeError:
                     pass
-        self._cards = made
-        self._built = list(made.values())
+            if w is None:
+                try:
+                    w = self._make(item)
+                    self._pool_new += 1
+                except Exception as e:
+                    # v1.46.2：建卡失败也要留下**等高占位**，否则该格子是一个洞
+                    # （用户截图里行与行之间那道"间隙"就是这种洞 + 被裁的高度）
+                    applog.log(f"建卡失败 idx={idx}: {e}", "error")
+                    w = QFrame()
+                    w.setObjectName("CardPlaceholder")
+            w.setParent(self._body)
+            made[idx] = w
+        for row, c, idx, item in cells:
+            w = made.get(idx)
+            if w is not None:
+                try:
+                    h = w.height() or (rh - 12)
+                    # 高度用于实测行高时可能偏小（还没应用固定尺寸），兜底取 rh-12
+                    if h < 20:
+                        h = rh - 12
+                    # 横向：第 c 列占据 [c*pitch, (c+1)*pitch)，卡片在格内居中 →
+                    # 左侧零留白、右侧零留白，且列间距随窗口宽度连续变化。
+                    x = int(round(c * pitch + (pitch - cell_w) / 2.0))
+                    # ⚠ 必须用**绝对行坐标** row*rh：`_body` 有整个列表那么高，
+                    # 滚动条滚的是整页；若按 (row-r0) 摆，卡片会全堆在 body 顶部，
+                    # 滚到中间就是一片空白（用户截图的「间隙 / 消失」正是这个）。
+                    w.setGeometry(x, row * rh, cell_w, h)
+                    w.show()
+                except RuntimeError:
+                    pass
+        keep = {}
+        # ⚠ 列数 / 可用宽 / 卡宽任一变化时，`idx` 与「哪一格」的对应关系就变了 ——
+        #   此时绝不能保留旧卡（否则会被当成本窗口的卡直接复用 → 显示上一套布局的内容）。
+        #   冒烟里那条「滚一行新建 0 张」就是这么翻出来的：列数 8→3 之后，
+        #   旧卡 idx=24 原指「第 3 行第 0 列」，新布局里却指「第 8 行第 0 列」。
+        _layout_key = (cols, width, cell_w)
+        _keep_rows = self._KEEP_ROWS if _layout_key == getattr(
+            self, "_keep_layout", _layout_key) else 0
+        self._keep_layout = _layout_key
+        keep_lo = (r0 - _keep_rows) * cols
+        keep_hi = (r1 + _keep_rows + 1) * cols - 1
+        for idx, w in self._cards.items():
+            if idx in made:
+                keep[idx] = w
+                continue
+            # v2.1.4：**窗口外不立刻销毁**。压测实测（真窗口 1920×1080、45 张/窗）：
+            # 单轮 `_render` 中位 162ms，其中绝大部分是逐张 `QWidget.show()`
+            # （0.78ms 自身 + QSS polish，45 张 ≈ 160ms）—— 而滚轮一格只走 60px，
+            # 窗口才挪 1 行，却要把整窗 45 张全删了重建。结果是「每滚一格卡 150ms」。
+            # 保留窗口上下各 `_KEEP_ROWS` 行活卡后，小幅滚动通常 0 新建（只改位置），
+            # 只有真正跨出余量才建新卡。余量不放太大：每行 8 张 ≈ 8 个控件树。
+            # ⚠ 只影响「销毁时机」，不影响窗口计算与卡片位置 —— 即使某张卡意外
+            # 落在保留区外被留下，它也只会被 body 裁掉，不会画到错误的位置上。
+            if keep_lo <= idx <= keep_hi:
+                keep[idx] = w
+                continue
+            # v2.1.6：出窗口的卡进控件池（不是销毁）。下一格 `bind()` 直接复用，
+            # 省掉重建控件 + QSS polish 的开销。
+            try:
+                w.hide()
+                try:
+                    if getattr(w, "_selected", False):
+                        w.set_selected(False)      # 停掉隐藏卡上的流光定时器
+                except (AttributeError, RuntimeError):
+                    pass
+                if len(self._pool) < self._POOL_MAX and hasattr(w, "bind"):
+                    # v2.1.6：这张卡可能正被 MainWindow 记成「当前选中」。
+                    # 它马上要 bind 成另一部片子，引用必须摘掉 —— 否则用户再点
+                    # 工具栏的「收藏」会作用到卡片现在显示的那一部上。
+                    try:
+                        mw = getattr(getattr(w, "_on_select", None), "__self__", None)
+                        if mw is not None and getattr(mw, "_selected_card", None) is w:
+                            mw._selected_card = None
+                    except Exception:
+                        pass
+                    self._pool.append(w)
+                else:
+                    w.setParent(None)
+                    w.deleteLater()
+            except RuntimeError:
+                pass
+        # ⚠ 必须重建字典：被销毁的项要从 `_cards` 摘掉，否则字典只增不减
+        #   （第一版照抄旧代码只 `self._cards = made` 而忘了这里，活卡滚到 369 张）。
+        keep.update(made)
+        self._cards = keep
+        self._built = list(keep.values())
         self._loaded = min(self._total, (r1 + 1) * cols)
         # 滚动换窗：有新卡片要建 → 报「缓存中」，让状态栏进度条点亮
         # （NULL 到 NULL 之间的最短可见时长由 MainWindow._on_busy 保证）。
         set_busy(None)
         self._update_head()
+        # v2.1.2（反馈 30-2）：预算用完 → 记下「还有格子没建」，下一轮事件循环接着补。
+        # 不清 `_win_key`，所以那一轮只补卡、不重算窗口，也不重新查库（除 fetch 之外）。
+        self._need_more = len(todo) > built
+        if self._need_more:
+            QTimer.singleShot(0, self._render)
+        if not skip_pad and not self._need_more:
+            self._want_full = False    # 满窗已建完 → 下次滚动重新按需降载
+        self._last_ms = (time.monotonic() - t_start) * 1000.0
+        # v2.1.8（反馈 4）：**滚动前预取封面**。
+        # 症状：「图片只有滚轴到了才渲染」—— 每张卡的封面只在 `bind()` 里发起解码，
+        #   而 bind 只对已建出来的卡调用，overscan 行之外的封面一张都没开始读。
+        #   用户往下一滚，新一行的卡先出占位图、再等磁盘解码，观感就是「滚到哪读到哪」。
+        # 做法：窗口之外**再向下 2 行**的封面，先把解码结果灌进 `_COVER_CACHE`（不建卡）。
+        #   等真正滚到那里时 `_cover_cached()` 直接命中 → 卡一出现就是成图。
+        # 只预取「向下」：滚轮 99% 是往下走；向上回滚时上一屏多半还在缓存里
+        #   （`_COVER_CACHE` 是 800 张的 LRU，约 17 屏）。
+        # 代价：一次最多 2×cols 次后台解码，命中缓存则零开销；用 singleShot 错开，
+        #   绝不和本轮建卡抢主线程。
+        if not self._need_more:
+            try:
+                QTimer.singleShot(40, lambda: self._prefetch_covers(r0, r1, cols))
+            except Exception:
+                pass
+        if os.environ.get("LMC_DEBUG_GRID"):
+            # 只在排查时开（`set LMC_DEBUG_GRID=1`）：把每一轮渲染的窗口、预算、
+            # **空洞数**都写进 app.log。真机没有控制台，「滚动时出现一条空白带」
+            # 这类问题只能靠「哪一轮窗口里有几格没建出来」来定位。
+            _want_idx = set(row * cols + c for (row, c, _i, _it) in cells)
+            _holes = len(_want_idx - set(made))
+            applog.log("GRID y=%s win=(%s,%s) vis=(%s,%s) cols=%s cw=%s rows=%s "
+                       "cells=%s cards=%s built=%s holes=%s need=%s skip=%s "
+                       "ph=%s pn=%s pool=%s ms=%.1f"
+                       % (y, r0, r1, vis0, vis1, cols, cell_w, len(rows),
+                          len(cells), len(made), built, _holes, self._need_more,
+                          skip_pad, self._pool_hit, self._pool_new,
+                          len(self._pool), self._last_ms))
+
+    #: 视口**下方**预取几行（v2.2.2 由 2 提到 5）。一行 8 张 → 40 张 ≈ 1.6 屏。
+    #  为什么敢加大：本机实测「滚一屏」的封面本来就要读，提前读只是把耗时挪到滚动之前；
+    #  命中缓存时零开销（`_cover_cached` 只查内存）。5 行 ≈ 40 次后台解码，队列上限 800。
+    PREFETCH_DOWN = 5
+    #: 视口**上方**预取几行（回滚用）。只留 2 行：滚轮 99% 往下，上方还有 `_KEEP_ROWS`
+    #  的活卡与 LRU 缓存兜着（800 张 ≈ 20 屏）。
+    PREFETCH_UP = 2
+
+    def _prefetch_covers(self, r0, r1, cols):
+        """把视口**上下**几行的封面先解码进缓存（不建卡），滚到那里即可直接命中。
+
+        v2.1.8：只预取下方 2 行（用户反馈「图片只有滚轴到了才渲染」）。
+        v2.2.2（0163「加大画面外预加载，做到无缝滚动的感觉」）：下方 2 → 5 行、上方补 2 行。
+        判据仍是「缓存里没有才请求」—— 已解过的、正在解的都不会重复读盘。
+
+        只处理有 `_img` 的卡（海报卡）；演员/导演/文件夹卡尺寸不同、各自的
+        avatar / 拼贴逻辑本来就带缓存，不在此列 —— 拿错尺寸 `_cover_cached` 永远
+        不命中，白读一次盘还占缓存位。
+        """
+        try:
+            if not self._virtual or not self._cards or not self.isVisible():
+                return
+            if not _qt_alive(self, self._body):
+                return
+            card = next(iter(self._cards.values()))
+            lb = getattr(card, "_img", None)
+            if lb is None or not _qt_alive(self, lb):
+                return
+            w, h = int(lb.width()), int(lb.height())
+            if w <= 1 or h <= 1:
+                return
+
+            spans = []
+            down_lo = (int(r1) + 1) * cols
+            if down_lo < self._total:
+                spans.append((down_lo, cols * self.PREFETCH_DOWN))
+            up_hi = int(r0) * cols                       # 上方：r0 之前那几行
+            if up_hi > 0:
+                up_lo = max(0, (int(r0) - self.PREFETCH_UP) * cols)
+                spans.append((up_lo, up_hi - up_lo))
+
+            for off, lim in spans:
+                for it in self._safe_fetch(off, lim) or []:
+                    try:
+                        p = it.get("poster") or it.get("thumb")
+                    except AttributeError:
+                        continue
+                    if not p or _cover_cached(p, w, h) is not None:
+                        continue
+                    _folder_fetch_cover(p, w, h, lambda: None)
+        except Exception:
+            return
 
     def wheelEvent(self, ev):
         """v1.46.6（反馈 1）：虚拟网格里，滚轮一律转交给页面视口。
@@ -1644,6 +2276,8 @@ class LazyGrid(QWidget):
         try:
             vp = self._viewport
             if self._virtual and vp is not None and _qt_alive(self, vp):
+                # v2.1.6：真实滚轮 → 标记「用户已接管」，让还在跑的恢复循环停手
+                self._user_scrolled = True
                 QApplication.sendEvent(vp, ev)
                 ev.accept()
                 return
@@ -1652,7 +2286,18 @@ class LazyGrid(QWidget):
         super().wheelEvent(ev)
 
     def eventFilter(self, obj, ev):
-        if self._virtual and ev.type() == QEvent.Resize:
+        # ★ v2.1.7（反馈 39-2 / 40-2）：位置恢复只跑 250ms，但这段时间里任何一次
+        # **滚轮 / 触摸板 / 惯性滚动**都必须立刻让恢复循环停手，否则下一拍
+        # `setValue(want)` 就把用户刚滚出去的位置抢回去（「滚快了往回跳」）。
+        # 为什么必须在**视口**这一层拦：滚轮事件可能被直接投递给视口
+        # （`QApplication.sendEvent(vp, ev)`），Qt 不会再冒泡到 `LazyGrid.wheelEvent`，
+        # 那里的 `_user_scrolled = True` 就漏掉了。视口是本网格 EventFilter 的订阅方，
+        # 事件一定先过我这里。
+        et = ev.type()
+        if et in (QEvent.Wheel, QEvent.ScrollPrepare, QEvent.Scroll):
+            if getattr(self, "_restore_value", None) is not None:
+                self._user_scrolled = True
+        elif self._virtual and et == QEvent.Resize:
             try:
                 self._body_w = max(120, obj.width())   # 视口宽度变了 → 重算列宽
                 self._cols_now = 0
@@ -1867,47 +2512,41 @@ class ScanWorker(QThread):
         self._gone = 0            # 累计减少（索引里有、这一遍在磁盘上没见到）
         self._dirty = False       # 上次 live 之后有没有值得重画的变化
         self._path_done = 0       # 本条路径已处理
-        self._path_total = 0      # 本条路径的视频文件总数（分母，只数这一条）
+        self._path_total = 0      # 本条路径的分母（= 索引条数 + 本遍新发现的，只数这一条）
+        self._indexed = []        # 本条路径索引里的 file_path（算「减少」的分母，v2.1.0）
         self._path_unreadable = False   # 本条路径整条读不了（盘没插 / 权限不足）
         self._touched = set()     # 本条路径这一遍实际见到的文件（算「减少」用）
         self._i_path = 0
         self._n_paths = 0
         self._root = ""
+        self._finished = False    # 全部路径扫完：允许进度报真实的 100%（见 _tick）
         # quiet：后台定时扫描用 —— 它没有界面，别为它算百分比 / 发信号
         self._quiet = bool(quiet)
         # total_hint / precount：v2.0.5 起**不再参与进度计算**（统计已改为逐路径进行），
         # 形参只为兼容既有调用点保留，函数体里不再保存它们，免得又有人拿它当分母。
         _ = (total_hint, precount)
 
-    def _count_path(self, root):
-        """只数**这一条**路径下的视频文件（走目录元数据，不读文件内容）。
+    def _prepare_path(self, root):
+        """准备一条路径的分母与「减少」基准 —— **零磁盘遍历**。
 
-        v2.0.5：这是「先扫全部路径的总数」那一步的替代品。数 4.8 万片要几十秒，
-        期间界面一动不动 —— 现在拆成 N 段，每段只等一条路径，且分母是这条路径的真数。
+        v2.1.0（路线 A）：这里原来是 `_count_path()`，它为了拿到进度条分母
+        `os.walk` 把整棵树走了一遍。而 `scan_library()` 马上还要再走一遍 ——
+        4 小时里有近 1/3 的时间花在「只为了数个数」上。
+        现在分母直接用**索引里这一条路径的条数**（一条 SQL，751 条实测 6ms），
+        语义还更贴：进度条数的是「处理完的条目」，索引行就是条目。
+        ⚠ 它是**估计值**：这一遍可能扫出新片（`done` 会超过它），首次建库时它甚至是 0。
+          这两个情况由 `_tick()`（分母兜到 `done+1`）与 `_finish_progress()`（收尾对齐
+          并放开 100%）处理，不在这里补正。
 
-        返回**视频文件数**；路径本身读不了（盘没插 / 权限不足 / 网络盘掉线）时返回 -1，
-        让调用方别再拿它当分母、也别把整库误报成「减少」。
+        返回 `(readable, indexed)`；`readable=False`（盘没插 / 网络盘掉线）时
+        调用方不统计「减少」，否则会把整库误报成减少。
         """
+        readable = os.path.isdir(root)          # 单次 stat(目录)，≈5ms
         try:
-            with os.scandir(root):
-                pass
-        except OSError:
-            return -1
-        n = 0
-        last = 0.0
-        try:
-            for _dp, _dn, fns in os.walk(root):
-                for f in fns:
-                    if f.lower().endswith(scanner_mod.VIDEO_EXTS):
-                        n += 1
-                now = time.monotonic()
-                if (not self._quiet) and now - last >= 0.4:
-                    last = now
-                    self.tick.emit(0, 0, "正在统计路径 %d/%d 的文件数… 已找到 %d 个"
-                                   % (self._i_path, self._n_paths, n))
+            indexed = db.media_paths_under(root)
         except Exception:
-            return n
-        return n
+            indexed = []
+        return readable, indexed
 
     def _count_gone(self, root):
         """本条路径「索引里有、这一遍却在磁盘上没见到」的条数 → 就是「减少」。
@@ -1915,15 +2554,13 @@ class ScanWorker(QThread):
         只对**没被这一遍碰到**的那几个候选做一次 `exists()`，不整库遍历，代价极小。
         路径整条读不了时**不统计**（返回 0）—— 否则盘没插 / 网络盘掉线会把整库
         误报成「减少」，那才是最吓人的假数。
+
+        v2.1.0：用 `_prepare_path()` 已经取到的索引列表，不再重查一遍 SQL。
         """
         if self._path_unreadable:
             return 0
-        try:
-            indexed = db.media_paths_under(root)
-        except Exception:
-            return 0
         n = 0
-        for fp in indexed:
+        for fp in self._indexed:
             if not fp or fp in self._touched:
                 continue
             try:
@@ -1932,6 +2569,17 @@ class ScanWorker(QThread):
             except OSError:
                 continue
         return n
+
+    def _finish_progress(self):
+        """收尾那一次 tick：分母对齐实际处理数，并且**允许报真实的 100%**。
+
+        v2.1.0：分母是「索引条数」这个估计值，这一遍可能扫出新片（甚至首次建库时是 0）。
+        扫的过程中 `_tick` 会把分母兜到 `done+1`（所以最多 99%，不会出现「103%」，
+        也不会在新增较多时一直顶在 100%）；到这里才把分母对齐成真实处理数、放开 100%。
+        """
+        self._finished = True
+        self._path_total = max(self._path_total, self._path_done)
+        self._tick(force=True)
 
     def run(self):
         try:
@@ -1944,12 +2592,12 @@ class ScanWorker(QThread):
                 self._root = p
                 self._touched = set()
                 self._path_done = 0
-                # ① 先数这一条（不定长状态：进度环转圈）
-                _n = self._count_path(p)
-                self._path_unreadable = (_n < 0)
-                self._path_total = max(0, _n)
+                # ① 先把分母拿到（读目录 1 次 + 查索引 1 次，都是毫秒级）
+                readable, self._indexed = self._prepare_path(p)
+                self._path_unreadable = not readable
+                self._path_total = len(self._indexed)
                 self._tick(force=True)
-                # ② 再扫这一条，扫完才轮到下一条
+                # ② 再扫这一条，扫完才轮到下一条（v2.1.0：只走这一遍了）
                 c = scanner_mod.scan_library(
                     p, lambda m: self._on_progress(m),
                     library_name=self.library_name, mode=self.mode,
@@ -1963,7 +2611,8 @@ class ScanWorker(QThread):
             counts["new"] = self._new
             counts["changed"] = self._changed
             counts["removed"] = self._gone
-            self._tick(force=True)
+            self._finish_progress()   # 收尾这次 tick 才报 100%（并让分母对齐实际处理数）
+            self.live.emit()          # 扫完再刷一次，确保界面反映最终结果
             self.live.emit()          # 扫完再刷一次，确保界面反映最终结果
             self.done.emit(counts)
         except Exception as e:
@@ -1981,7 +2630,7 @@ class ScanWorker(QThread):
             base = os.path.basename(str(self._root).rstrip("\\/")) or str(self._root)
             parts.append(base)
         if self._path_total:
-            parts.append(f"{self._path_done}/{self._path_total}")
+            parts.append(f"{min(self._path_done, self._path_total)}/{self._path_total}")
         elif self._path_done:
             parts.append(f"已处理 {self._path_done}")
         if self._new:
@@ -1999,7 +2648,14 @@ class ScanWorker(QThread):
         if not force and now - self._last_tick < 0.25:
             return
         self._last_tick = now
-        self.tick.emit(self._path_done, self._path_total, self._msg())
+        # v2.1.0：分母现在是「索引里的条数」这个**估计值**，而这一遍可能扫出新片
+        # （`_path_done` 超过分母）。做法是上报时把分母兜到 `done+1`：
+        # 扫完最后一条之前百分比最多 99%，真正 100% 只在收尾那次 tick 出现 ——
+        # 否则新库（分母 0）或一次新增几百片时，进度环会一直顶在 100% 看着像卡死。
+        _tot = self._path_total
+        if _tot > 0 and not self._finished:
+            _tot = max(_tot, self._path_done + 1)
+        self.tick.emit(self._path_done, _tot, self._msg())
 
     def _on_item(self, info):
         """scanner 每处理完一个条目回调一次（在扫描线程里）。"""
@@ -2262,6 +2918,26 @@ class PosterCard(QFrame):
     """影片卡片：图片与标题严格分区不重叠；小字固定两行显示「演员 / 导演」；
     单击选中(粉色流光外轮廓)、双击进入详情。底色与边框均自绘。"""
 
+    @staticmethod
+    def _calc_parts(media):
+        """副信息那一条要显示什么（评分 / 年份 / 画质）。构造与 `bind()` 共用。"""
+        cc = cfg.get_settings().content_cards
+        parts = []
+        if cc.get("show_rating", True) and media.get("rating") is not None:
+            parts.append("★ %.1f" % media["rating"])
+        if cc.get("show_year", True):
+            parts.append(str(media.get("year") or "?"))
+        if cc.get("show_quality", True) and media.get("quality"):
+            parts.append(media["quality"])
+        return parts
+
+    @staticmethod
+    def _calc_crew(cc, actor_crew, director_crew, actor_text, director_text):
+        """小字（演员 / 导演）要几行。构造与 `bind()` 共用。"""
+        return _build_crew_lines(
+            cc.get("show_actors", True), cc.get("show_directors", True),
+            actor_crew, director_crew, actor_text, director_text)
+
     def __init__(self, media, on_open, actor_text="", director_text="",
                  on_select=None, parts_count=0, on_play=None, on_fav=None,
                  reason="", actor_crew=None, director_crew=None):
@@ -2284,27 +2960,36 @@ class PosterCard(QFrame):
         # 「内容卡片」设置：评分 / 年份 / 画质 / 演员 / 导演 都可单独开关（v1.11.1）。
         # 先算出到底要渲染哪几块，再定卡高 —— 否则关掉一块就会露出空白或被裁。
         cc = cfg.get_settings().content_cards
-        parts = []
-        if cc.get("show_rating", True) and media.get("rating") is not None:
-            parts.append("★ %.1f" % media["rating"])
-        if cc.get("show_year", True):
-            parts.append(str(media.get("year") or "?"))
-        if cc.get("show_quality", True) and media.get("quality"):
-            parts.append(media["quality"])
-        crew_lines = _build_crew_lines(
-            cc.get("show_actors", True), cc.get("show_directors", True),
-            actor_crew, director_crew, actor_text, director_text)
-        self.setFixedSize(POSTER_CARD_W,
-                          poster_card_height(len(crew_lines), bool(parts)))
+        parts = self._calc_parts(media)
+        crew_lines = self._calc_crew(cc, actor_crew, director_crew,
+                                     actor_text, director_text)
+        # v2.1.6（需求 3：卡片控件池）：这四块**一律建出来**，靠 setVisible 控制。
+        # 原来 sub/crew/badge/按钮都是「有数据才建」，复用一张卡时就没法凭空变出来。
+        # 同网格内 `content_cards` 不变 → 卡高一致 → 池里换内容不用改尺寸。
+        self._card_h = poster_card_height(len(crew_lines), bool(parts))
+        self.setFixedSize(POSTER_CARD_W, self._card_h)
         self.setAttribute(Qt.WA_StyledBackground, False)   # 自绘底色，避免被样式背景覆盖
         v = QVBoxLayout(self)
         v.setContentsMargins(_CARD_PAD, _CARD_PAD, _CARD_PAD, _CARD_PAD)
         v.setSpacing(_CARD_SPACING)
         img = QLabel()
-        pm = _cached_cover(media.get("poster") or media.get("thumb"), POSTER_W, POSTER_H)
-        if pm.isNull():
-            pm = placeholder_pixmap(POSTER_W, POSTER_H, text=(media.get("title") or "影")[:1])
-        img.setPixmap(pm)
+        self._img = img
+        # v2.1.3：**未命中缓存时不再同步读盘**。网络盘冷读一张海报 37ms
+        # （p90 64ms），一屏 45 张就是 1.7~3.7 秒的主线程阻塞 —— 首屏「慢半拍」
+        # 和快滚「卡住后猛跳」都是它。这里先贴占位图（缓存过的，0.0ms），
+        # 真图交给后台线程池，到了再 setPixmap（尺寸不变，不会引起重排）。
+        _poster = media.get("poster") or media.get("thumb")
+        # v2.1.6：这一格「现在是谁」的令牌 —— 池化复用后用它挡掉迟到的旧封面
+        _ctok = (media.get("id"), _poster)
+        img.setProperty("coverToken", _ctok)
+        _hit = _cover_cached(_poster, POSTER_W, POSTER_H)
+        if _hit is not None:
+            img.setPixmap(_hit)
+        else:
+            img.setPixmap(placeholder_pixmap(POSTER_W, POSTER_H,
+                                             text=(media.get("title") or "影")[:1]))
+            if _poster:
+                _cover_async_into(img, _poster, POSTER_W, POSTER_H, token=_ctok)
         img.setFixedSize(POSTER_W, POSTER_H)
         img.setStyleSheet("border-radius:6px;")
         v.addWidget(img, alignment=Qt.AlignCenter)
@@ -2327,55 +3012,86 @@ class PosterCard(QFrame):
         v.addWidget(title)
         # v2.0.5（反馈 2）：收藏的影片标题变金黄色，且点星标**就地**改色（不重建卡片）
         self._title = title
+        self._title_tinted = False     # v2.1.2：标题当前有没有打「收藏金」（避免每次建卡都 setStyleSheet）
         self._apply_title_color()
-        # 副信息：评分 / 年份 / 画质（三项都受内容卡片设置控制；全关则整块不建，卡高相应缩短）
-        sub = None
-        if parts:
-            sub = QLabel("  ·  ".join(parts))
-            sub.setObjectName("CardSub")
-            sub.setAlignment(Qt.AlignCenter)
-            sub.setFixedHeight(_SUB_H)
-            v.addWidget(sub)
+        # 副信息：评分 / 年份 / 画质（三项都受内容卡片设置控制；全关则整块隐藏，卡高相应缩短）
+        # v2.1.6：一律建出来 —— 池化复用时要能「凭空长出」这块，隐藏时不占高度。
+        # ⚠ **必须带 parent**（v2.1.8 修）：下一行就在 `addWidget` **之前** `setVisible`，
+        #   无父控件时那一刻它会变成顶层窗口（每建一张卡闪一个小窗，用户看到的
+        #   「不停有弹窗 / 一堆窗口」就是它）。构造即给父，顺序就无关了。
+        sub = QLabel("  ·  ".join(parts), self)
+        sub.setObjectName("CardSub")
+        sub.setAlignment(Qt.AlignCenter)
+        sub.setFixedHeight(_SUB_H if parts else 0)
+        sub.setVisible(bool(parts))
+        v.addWidget(sub)
+        self._sub = sub
         # 小字：演员 + 导演（按开关逐行生成；缺数据用「—」占位，行数变化时卡高同步变化）
-        crew = None
-        if crew_lines:
-            crew = QLabel("<br>".join(crew_lines))
-            crew.setObjectName("CardCrew")
-            crew.setTextFormat(Qt.RichText)
-            crew.setStyleSheet("font-size:10px;color:#a1a1aa;line-height:1.4;")
-            crew.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-            crew.setWordWrap(False)
-            crew.setFixedHeight(_LINE_H * len(crew_lines))
-            v.addWidget(crew)
-        self._facts = crew if crew is not None else _TextSummary()
+        # ⚠ **必须带 parent**（v2.1.8 修，同 sub）：这一行是「一堆窗口」的主犯 ——
+        #   实测每建一张卡都会 `setVisible(bool(crew_lines))`，无父控件 → 4x~130x32
+        #   的顶层小窗，视频里那个带系统标题栏、客户区浅灰的小窗就是它。
+        crew = QLabel("<br>".join(crew_lines), self)
+        crew.setObjectName("CardCrew")
+        crew.setTextFormat(Qt.RichText)
+        crew.setStyleSheet("font-size:10px;color:#a1a1aa;line-height:1.4;")
+        crew.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        crew.setWordWrap(False)
+        crew.setFixedHeight(_LINE_H * len(crew_lines) if crew_lines else 0)
+        crew.setVisible(bool(crew_lines))
+        v.addWidget(crew)
+        self._crew = crew
+        self._facts = crew if crew_lines else _TextSummary()
         for _c in (img, title, sub, crew):
             if _c is not None:
                 _c.setAttribute(Qt.WA_TransparentForMouseEvents, True)
 
         # v1.15.0：有分片（选集）的影片在卡片右上角加「选集 N」角标
-        if self._parts_count:
-            badge = QLabel(f"选集 {self._parts_count}")
-            badge.setObjectName("PartsBadge")
-            badge.setStyleSheet(
-                "background:#66a9ff;color:#0a0a0b;font-size:10px;font-weight:bold;"
-                "border-radius:3px;padding:1px 5px;")
-            badge.setFixedSize(54, 16)
-            badge.move(POSTER_CARD_W - 54 - 6, 6)
-            badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-            self._parts_badge = badge
+        # v2.1.6：一律建出来，池化复用时按需显示/隐藏
+        # ⚠ **必须带 parent**（v2.1.7 修）：v2.1.6 改成「一律建出来」时漏了 parent，
+        #   而这行有 `setVisible(True)` —— 对**无父控件**的 QWidget 调 setVisible(True)
+        #   等于 `show()`，它会变成一个**真正的顶层窗口**（Windows 还会给它配一个
+        #   `_q_titlebar`）。实测每切一次页泄漏 ~45 个 54×16 的可见小窗，任务栏里堆一长串
+        #   「只有图标、没有标题」的条目，桌面上就是「不停冒出来的小弹窗」。
+        #   真机判据：`QApplication.topLevelWidgets()` 里出现 `QLabel/PartsBadge/parent=None`。
+        # v2.1.8（反馈 1）：样式重做。原来是一块**浅蓝实底 #66a9ff + 深色字**
+        #   （54×16 固定尺寸），压在海报上既跳脱又像「调试标签」，且「选集 12」会被裁。
+        #   改成**半透明黑玻璃胶囊 + 1px 亮描边 + 白色小粗字**：
+        #     · 底色 rgba(10,10,12,.72)：海报再亮也能压住，白字对比 ≥ 7:1；
+        #     · 描边 rgba(255,255,255,.28)：与全站「玻璃面板」同一语言；
+        #     · 高度 18、左右 padding 7、圆角 9（= 胶囊）；宽度按文字自适应，
+        #       只在过短时兜一个 46 的下限 —— 不再写死 54，多位数也不裁。
+        badge = QLabel(f"选集 {self._parts_count}", self)
+        badge.setObjectName("PartsBadge")
+        badge.setStyleSheet(
+            "background: rgba(10, 10, 12, 0.72);"
+            "color: #ffffff; font-size: 10px; font-weight: bold;"
+            "border: 1px solid rgba(255, 255, 255, 0.28);"
+            "border-radius: 9px; padding: 0px 7px;")
+        badge.setFixedHeight(18)
+        badge.adjustSize()
+        badge.setMinimumWidth(46)
+        badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        badge.setVisible(bool(self._parts_count))
+        self._parts_badge = badge
+        self._place_parts_badge()
 
         # v1.17.0（反馈 3）：右下角圆形播放按钮 —— 不必进详情页即可直接播放。
         # 它是**真控件**（上面那些子标签都设了 WA_TransparentForMouseEvents，它没有），
         # 所以点它只会触发播放，不会穿透到卡片变成「选中 / 双击打开详情」。
         # 只有 file_path 确实是视频文件的条目才建按钮（见 playable_media）。
         # v1.21.0（反馈 2）：三角形改几何绘制居中，不再用字符「▶」。
+        # v2.1.6：只要回调在就建按钮，是否显示交给 playable_media —— 池化复用同一张卡时
+        # 能从「无按钮」变成「有按钮」。
+        # ⚠ `lambda: self._on_play(self.media)` 里的 `self.media` 是**取用时**才求值，
+        #   存的是 self 而不是那一刻的 media，所以 bind() 换完 media 回调自动跟着走。
         self.play_btn = None
-        if on_play is not None and playable_media(media):
+        if on_play is not None:
             b = _PlayGlyphButton(self)
             b.setToolTip("直接播放（不进详情页）")
             b.clicked.connect(lambda: self._on_play(self.media))
             b.move(_CARD_PAD + POSTER_W - _CARD_BTN - _BTN_INSET,
                    _CARD_PAD + POSTER_H - _CARD_BTN - _BTN_INSET)
+            b.setVisible(playable_media(media))
             b.raise_()
             self.play_btn = b
 
@@ -2392,17 +3108,130 @@ class PosterCard(QFrame):
             fb.raise_()
             self.fav_btn = fb
 
+        # v2.1.7 兜底：卡片里那些「先建出来、是否显示交给 setVisible」的控件**必须有父**。
+        # 只要有一个漏了 parent，`setVisible(True)` 就会让它变成顶层窗口 —— 也就是用户
+        # 看到的「不停冒出来的小弹窗」+「任务栏堆一长串只有图标的条目」。
+        # 与其靠人记着每个 `QLabel(...)` 都写 self，不如在这里一次治好（幂等、无副作用）。
+        for _w in (getattr(self, "_sub", None), getattr(self, "_crew", None),
+                   getattr(self, "_parts_badge", None), self.play_btn, self.fav_btn):
+            if _w is not None and _w.parent() is not self:
+                _w.setParent(self)
+
+    def _place_parts_badge(self):
+        """把「选集 N」角标贴到海报右上角（v2.1.8）。
+
+        宽度随文字走（`adjustSize()` 后取 sizeHint），所以必须在**每次 setText 之后**
+        再摆一次 —— 否则「选集 1」→「选集 12」时胶囊会按旧宽度裁字。
+        锚点用海报右边缘（`_CARD_PAD + POSTER_W`），不是卡片右边缘，
+        这样角标永远压在海报上，不会跑到卡片留白里。
+        """
+        b = getattr(self, "_parts_badge", None)
+        if b is None:
+            return
+        w = max(46, b.sizeHint().width())
+        b.resize(w, 18)
+        b.move(_CARD_PAD + POSTER_W - w - 6, _CARD_PAD + 2)
+
+    def bind(self, pair):
+        """把另一部片子的内容换到这张**已经建好**的卡上（v2.1.6 需求 3：卡片控件池）。
+
+        为什么值得做：压测实测建一张卡 0.78ms，大头是 `QWidget()` 构造 + QSS polish
+        （一屏 45 张 ≈ 160ms）；而内容其实只有**几处文字 + 一张封面**要换，
+        复用后一轮约 0.05ms/张。
+
+        返回 False = 「这张卡承接不了这一条」，调用方据此新建卡。目前唯一情形是
+        **卡高不同**（内容卡片开关让某条少一行小字）：`LazyGrid` 的行高由首张卡
+        一次量定，同一网格里混进不同高度的卡会直接压行 / 重叠，宁可新建。
+
+        ⚠ 异步封面必须按令牌判重（见 `_cover_async_into` 的 `token`），
+          否则上一部片子迟到的解码结果会盖掉这一部。
+
+        ⚠ 不碰 `_timer` / `_selected`：选中态由网格统一管理（`_cards` 换人时
+          网格会先 `set_selected(False)`），这里越权清会打断正在跑的流光动画。
+        """
+        try:
+            m, c, parts_n = pair
+        except Exception:
+            return False
+        cc = cfg.get_settings().content_cards
+        parts = self._calc_parts(m)
+        crew_lines = self._calc_crew(cc, c.get("actors", []), c.get("directors", []),
+                                     "", "")
+        if poster_card_height(len(crew_lines), bool(parts)) != self._card_h:
+            return False
+        try:
+            self.media = m
+            self._parts_count = parts_n
+            self._reason = m.get("reason") or ""
+            self.setToolTip(self._reason)
+
+            # 标题（含「收藏 = 金黄」就地重算）
+            full = m.get("title", "") or ""
+            self._title.setText(_fit_lines(full, POSTER_W, 2, self._title.fontMetrics()))
+            self._title.setToolTip(full)
+            self._title_tinted = not bool(m.get("favorite"))   # 强制下一次真正落色
+            self._apply_title_color()
+
+            # 副信息 / 小字 / 角标
+            self._sub.setText("  ·  ".join(parts))
+            self._sub.setFixedHeight(_SUB_H if parts else 0)
+            self._sub.setVisible(bool(parts))
+            self._crew.setText("<br>".join(crew_lines))
+            self._crew.setFixedHeight(_LINE_H * len(crew_lines) if crew_lines else 0)
+            self._crew.setVisible(bool(crew_lines))
+            self._parts_badge.setText(f"选集 {self._parts_count}")
+            self._parts_badge.setVisible(bool(self._parts_count))
+            self._place_parts_badge()
+
+            # 播放按钮 / 收藏星标
+            if self.play_btn is not None:
+                self.play_btn.setVisible(playable_media(m))
+            if self.fav_btn is not None:
+                on = bool(m.get("favorite"))
+                self.fav_btn.set_on(on)
+                self.fav_btn.setToolTip("取消收藏" if on else "加入收藏")
+
+            # 封面（令牌先行，挡住上一部片子迟到的异步结果）
+            poster = m.get("poster") or m.get("thumb")
+            ctok = (m.get("id"), poster)
+            self._img.setProperty("coverToken", ctok)
+            hit = _cover_cached(poster, POSTER_W, POSTER_H)
+            if hit is not None:
+                self._img.setPixmap(hit)
+            else:
+                self._img.setPixmap(placeholder_pixmap(
+                    POSTER_W, POSTER_H, text=(m.get("title") or "影")[:1]))
+                if poster:
+                    _cover_async_into(self._img, poster, POSTER_W, POSTER_H, token=ctok)
+            return True
+        except RuntimeError:
+            return False            # 卡片已被 deleteLater
+        except Exception as e:
+            try:
+                applog.log("卡片复用失败：%s: %s" % (type(e).__name__, e), "warning")
+            except Exception:
+                pass
+            return False
+
     def _apply_title_color(self):
         """收藏的影片标题用金黄色（v2.0.5 反馈 2）。
 
         未收藏时把内联样式**清空**（回到 `QLabel#CardTitle` 的 #fafafa），
         这样主题相关的那部分仍由 QSS 说了算，代码里只补「收藏」这一种例外。
+
+        v2.1.2（反馈 30-2）：加「状态没变就不动」的短路。每次 `setStyleSheet`
+        （哪怕是空串）都会让 Qt 重新解析一遍该控件的样式规则，而建卡时它对每张卡
+        都要跑一次 —— 滚动时一屏几十张卡，纯属白烧。未收藏是绝大多数，直接跳过。
         """
         t = getattr(self, "_title", None)
         if t is None:
             return
+        want = bool(self.media.get("favorite"))
+        if getattr(self, "_title_tinted", False) == want:
+            return
+        self._title_tinted = want
         try:
-            if self.media.get("favorite"):
+            if want:
                 t.setStyleSheet("color:%s;" % uhero.FAV_TITLE)
             else:
                 t.setStyleSheet("")
@@ -2522,8 +3351,33 @@ FOLDER_COVER_H = 108
 FOLDER_CARD_H = _FOLDER_PAD * 2 + FOLDER_COVER_H + 4 + 18 + 4 + 16
 
 
-def folder_cover_pixmap(posters, w, h):
-    """文件夹卡片封面：把最多 2 张海报并排拼成一块（圆角裁剪 + 中缝暗线）。"""
+def folder_cover_slices(posters, w):
+    """把合集 / 文件夹的海报切成拼贴块，返回 `[(path, x, 块宽)]`。
+
+    ⚠ **拼贴与后台取图必须共用这一份切法**（v2.1.3 真机缺陷）：
+    单张海报的合集卡，拼贴时按**整宽 164** 取缓存，而后台预取却按**半宽 82** 存缓存，
+    键 `(path, 宽, 高)` 永远对不上 → 解码结果写进去了、拼贴却查不到，卡片封面
+    **一直空白**（标题和「共 N 部」都在，只有封面是深色底）。
+    真机 8254 个合集里有 69/120 是「共 1 部」，也就是过半的合集卡都是空白封面。
+    所以改成一份函数产出切法，`folder_cover_pixmap()` 画图与 `FolderCard` 预取都调它。
+    """
+    paths = [x for x in (posters or []) if x][:2]
+    if not paths:
+        return []
+    if len(paths) == 1:
+        return [(paths[0], 0, int(w))]
+    half = int(w) // 2
+    return [(paths[0], 0, half), (paths[1], half, int(w) - half)]   # 右侧补足余数像素
+
+
+def folder_cover_pixmap(posters, w, h, cached_only=False):
+    """文件夹卡片封面：把最多 2 张海报并排拼成一块（圆角裁剪 + 中缝暗线）。
+
+    `cached_only=True` 时**只查内存缓存、绝不读盘**：文件夹页首屏几十张卡、
+    每张拼 2 张海报，同步读网络盘实测要 2.5 秒（v2.1.3 实测「文件夹」是全工程
+    首次打开最慢的一页）。卡片先按缓存里已有的拼一张，缺的交给后台线程补，
+    到了再重拼一次（见 `FolderCard._repaint_cover`）。
+    """
     pm = QPixmap(w, h)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
@@ -2533,18 +3387,23 @@ def folder_cover_pixmap(posters, w, h):
     clip.addRoundedRect(QRectF(0, 0, w, h), 7, 7)
     p.setClipPath(clip)
     p.fillRect(0, 0, w, h, QColor("#18181b"))
-    paths = [x for x in (posters or []) if x][:2]
-    if not paths:
+    slices = folder_cover_slices(posters, w)
+
+    def _get(pp, ww, hh):
+        if cached_only:
+            hit = _cover_cached(pp, ww, hh)
+            return hit if hit is not None else QPixmap()
+        return _cached_cover(pp, ww, hh)
+
+    if not slices:
         p.drawPixmap(0, 0, placeholder_pixmap(w, h, text="夹"))
-    elif len(paths) == 1:
-        p.drawPixmap(0, 0, _cached_cover(paths[0], w, h))
     else:
-        half = w // 2
-        for i, pp in enumerate(paths):
-            sw = (w - half) if i else half          # 右侧那块补足余数像素
-            p.drawPixmap(i * half, 0, _cached_cover(pp, sw, h))
-        p.setPen(QPen(QColor(0, 0, 0, 130), 2))
-        p.drawLine(half, 0, half, h)
+        for pp, x, sw in slices:
+            p.drawPixmap(x, 0, _get(pp, sw, h))
+        if len(slices) > 1:
+            mid = slices[1][1]
+            p.setPen(QPen(QColor(0, 0, 0, 130), 2))
+            p.drawLine(mid, 0, mid, h)
     p.end()
     return pm
 
@@ -2573,9 +3432,19 @@ class FolderCard(QFrame):
         v.setContentsMargins(_FOLDER_PAD, _FOLDER_PAD, _FOLDER_PAD, _FOLDER_PAD)
         v.setSpacing(4)
         img = QLabel()
-        img.setPixmap(folder_cover_pixmap(posters, FOLDER_COVER_W, FOLDER_COVER_H))
+        self._img = img
+        self._posters = [x for x in (posters or []) if x][:2]
+        img.setPixmap(folder_cover_pixmap(self._posters, FOLDER_COVER_W, FOLDER_COVER_H,
+                                         cached_only=True))
         img.setFixedSize(FOLDER_COVER_W, FOLDER_COVER_H)
         v.addWidget(img, alignment=Qt.AlignCenter)
+        # v2.1.3：缓存里没有的那几张贴图去后台解码，回来再拼一次（最多 2 次）。
+        # 切法必须与 `folder_cover_pixmap` 同源 —— 否则单张卡的「整宽 164 / 半宽 82」
+        # 会各走一套缓存键，取回来的图查不到（见 `folder_cover_slices` 注释）。
+        for _pp, _x, _sw in folder_cover_slices(self._posters, FOLDER_COVER_W):
+            if _cover_cached(_pp, _sw, FOLDER_COVER_H) is not None:
+                continue
+            _folder_fetch_cover(_pp, _sw, FOLDER_COVER_H, self._repaint_cover)
         title = QLabel(name)
         title.setStyleSheet("color:#f87171;font-size:12px;font-weight:600;")
         title.setAlignment(Qt.AlignCenter)
@@ -2608,6 +3477,16 @@ class FolderCard(QFrame):
             warn.move(FOLDER_CARD_W - _FOLDER_PAD - 16, _FOLDER_PAD + 2)
             warn.setToolTip("目录不存在（可能已搬迁或盘符未挂载）")
             warn.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def _repaint_cover(self):
+        """后台补到一张海报后重拼封面（v2.1.3）。"""
+        if not _qt_alive(self, self._img):
+            return
+        try:
+            self._img.setPixmap(folder_cover_pixmap(
+                self._posters, FOLDER_COVER_W, FOLDER_COVER_H, cached_only=True))
+        except RuntimeError:
+            pass
 
     def enterEvent(self, e):
         self._hover = True
@@ -2927,12 +3806,18 @@ class ActorCard(QFrame):
         if not _qt_alive(self, self._avatar):
             return
         try:
-            pm = _cached_avatar(self._avatar_path, _ACTOR_AVATAR)
+            # v2.1.3：命中缓存立刻贴；未命中交给后台线程池（占位圆已经在 `_build` 里贴好）。
+            # 演员库首屏 36 张卡同步读网络盘 = 1.3 秒，正是「所有界面首次打开变慢」。
+            pm = _avatar_cached(self._avatar_path, _ACTOR_AVATAR)
         except Exception as e:                  # 单张图坏了不能拖垮整页
             applog.log("头像读取失败：%s" % e, "warning")
             return
-        if pm is not None and _qt_alive(self, self._avatar):
-            self._avatar.setPixmap(pm)
+        if pm is not None:
+            if _qt_alive(self, self._avatar):
+                self._avatar.setPixmap(pm)
+            return
+        if self._avatar_path:
+            _avatar_async_into(self._avatar, self._avatar_path, _ACTOR_AVATAR)
 
     def _toggle_fav(self):
         self._on_fav(self.person)
@@ -3113,6 +3998,12 @@ class AboutDialog(QDialog):
         sl.setWordWrap(True)
         v.addWidget(sl)
 
+        # v2.2.1（反馈 2）：版本检测条 —— 状态点 + 文案 + 上次检测时间 + 手动检测按钮。
+        # 自动检查由 `MainWindow.schedule_update_check()` 每小时跑一次（后台线程），
+        # 这里只负责「显示现状」，打开时立刻读一次已缓存的结论（瞬时，不联网）。
+        v.addWidget(self._update_bar())
+        self._render_update()
+
         tb = QTextBrowser()
         tb.setOpenExternalLinks(True)
         tb.setMarkdown(self._body())
@@ -3130,6 +4021,167 @@ class AboutDialog(QDialog):
         ok.setCursor(Qt.PointingHandCursor)
         ok.clicked.connect(self.accept)
         v.addWidget(ok, alignment=Qt.AlignRight)
+
+    # ---------------------------------------------------------------- 版本检测
+    #: v2.2.1（反馈 2）：关于页的「版本检测」。自动检查由 `MainWindow` 的定时器
+    #: 每小时触发一次（后台线程），本页只负责显示现状 + 手动强制检测。
+    def _update_bar(self):
+        """状态点 + 文案 + 上次检测时间 + 「检测更新」「前往下载」。
+
+        为什么单独做成一条控件、而不是写进正文 markdown：正文是静态 QTextBrowser，
+        而版本状态要**实时刷新**（后台线程出结论 → 信号回主线程）。
+        """
+        box = QFrame()
+        box.setObjectName("UpdateBox")
+        box.setStyleSheet(
+            "QFrame#UpdateBox{background:#18181b;border:1px solid #27272a;"
+            "border-radius:6px;}"
+            "QFrame#UpdateBox QLabel{background:transparent;border:none;}")
+        h = QHBoxLayout(box)
+        h.setContentsMargins(12, 8, 12, 8)
+        h.setSpacing(8)
+
+        cap = QLabel("版本检测")
+        cap.setStyleSheet("color:#a1a1aa;font-size:12px;")
+        h.addWidget(cap)
+
+        self._upd_dot = QLabel("●")
+        self._upd_dot.setStyleSheet("color:#71717a;font-size:11px;")
+        h.addWidget(self._upd_dot)
+
+        self._upd_text = QLabel("尚未检测")
+        self._upd_text.setStyleSheet("color:#e4e4e7;font-size:12px;")
+        h.addWidget(self._upd_text)
+
+        self._upd_time = QLabel("")
+        self._upd_time.setStyleSheet("color:#71717a;font-size:11px;")
+        h.addWidget(self._upd_time)
+
+        h.addStretch(1)
+
+        self._upd_go = compact_button("前往下载", 84, 26, "打开 GitHub 发行版页面")
+        self._upd_go.clicked.connect(self._open_releases)
+        self._upd_go.setVisible(False)
+        h.addWidget(self._upd_go)
+
+        self._upd_btn = compact_button("检测更新", 84, 26, "立即联网检查（忽略缓存）")
+        self._upd_btn.clicked.connect(self._check_now)
+        h.addWidget(self._upd_btn)
+
+        # 后台线程出结论 → 信号排队回主线程。**必须能被断开**：`AboutDialog` 每次
+        # 打开都是新实例（`AboutDialog(self).exec()`），不摘信号会 emit 到已析构对象。
+        self._upd_attached = False
+        if getattr(upd, "bus", None) is not None:
+            try:
+                upd.bus.result.connect(self._render_update)
+                self._upd_attached = True
+            except Exception:
+                pass
+        return box
+
+    def _detach_upd(self):
+        """摘掉信号（幂等）。`done()` / `closeEvent()` 都会走到。"""
+        if not getattr(self, "_upd_attached", False):
+            return
+        self._upd_attached = False
+        try:
+            upd.bus.result.disconnect(self._render_update)
+        except Exception:
+            pass
+
+    def done(self, r):
+        self._detach_upd()
+        super().done(r)
+
+    def closeEvent(self, e):
+        self._detach_upd()
+        super().closeEvent(e)
+
+    def _render_update(self, d=None):
+        """把结论画上去。
+
+        `d` 是信号带过来的**新结论**（此时 `manual_state()` 里可能还是 checking ——
+        worker 的 finally 在 emit 之后才执行）；`d` 为空表示「刚打开对话框，读缓存」，
+        这时才看 `manual_state()` 决定要不要显示「正在检测…」。
+        """
+        try:
+            if not _qt_alive(self, self._upd_text):
+                return
+            st = "idle"
+            if d is None:
+                d = upd.latest_result()
+                if not d.get("checked_at"):
+                    # 本进程还没查过 → 先把上一条落盘结论读进来（瞬时、不联网），
+                    # 否则重启后第一次打开关于页永远是「尚未检测」。
+                    d = upd.prime_from_cache(ver.VERSION)
+                st = upd.manual_state().get("state") or "idle"
+            has = bool(d.get("has_update"))
+            err = (d.get("error") or "").strip()
+            latest = d.get("latest") or ""
+            local = d.get("local") or ver.VERSION
+            if st == "checking":
+                dot, txt = "#a1a1aa", "正在检测…"
+            elif has:
+                dot, txt = "#fbbf24", "发现新版本 %s（当前 %s）" % (latest, local)
+            elif latest and err:
+                dot, txt = "#a1a1aa", "上次检测到 %s，本次未连上" % latest
+            elif latest:
+                # ⚠ 这里要显示**本机版本**，不是远端 tag。GitHub 上可能还停在
+                #   旧 tag（本项目发行版是手动发的），写「已是最新（v2.0.14）」
+                #   会让用户以为自己装的是 2.0.14 —— 远端值放 tooltip 里。
+                dot, txt = "#4ade80", "已是最新（当前 %s）" % local
+            elif err:
+                dot, txt = "#a1a1aa", "暂时连不上 GitHub（后台每小时重试）"
+            else:
+                dot, txt = "#71717a", "尚未检测"
+            self._upd_dot.setStyleSheet("color:%s;font-size:11px;" % dot)
+            self._upd_text.setText(txt)
+            self._upd_text.setStyleSheet(
+                "color:%s;font-size:12px;" % ("#fbbf24" if has else "#e4e4e7"))
+            ts = d.get("checked_at") or ""
+            self._upd_time.setText(("上次检测 " + ts[11:16]) if len(ts) >= 16 else "")
+            try:
+                self._upd_text.setToolTip(
+                    "当前 %s ｜ 远端最新 %s ｜ 上次检测 %s"
+                    % (local or "—", latest or "—", ts or "—"))
+            except RuntimeError:
+                pass
+            self._upd_go.setVisible(has)
+            self._upd_btn.setEnabled(st != "checking")
+            self._upd_btn.setText("检测中…" if st == "checking" else "检测更新")
+        except RuntimeError:
+            pass
+        except Exception as e:
+            try:
+                applog.log("版本检测刷新失败（忽略）：%s" % e)
+            except Exception:
+                pass
+
+    def _check_now(self):
+        """手动检测：强制联网（忽略缓存）。失败会如实显示，不像自动检查那样静默。"""
+        try:
+            r = upd.manual_async(ver.VERSION)
+        except Exception as e:
+            applog.log("版本检测启动失败：%s" % e)
+            return
+        if not r.get("started"):
+            return
+        try:
+            self._upd_dot.setStyleSheet("color:#a1a1aa;font-size:11px;")
+            self._upd_text.setText("正在检测…")
+            self._upd_text.setStyleSheet("color:#e4e4e7;font-size:12px;")
+            self._upd_btn.setEnabled(False)
+            self._upd_btn.setText("检测中…")
+        except RuntimeError:
+            pass
+
+    def _open_releases(self):
+        d = upd.latest_result()
+        url = d.get("url") or upd.RELEASES_PAGE
+        try:
+            QDesktopServices.openUrl(QUrl(url))
+        except Exception as e:
+            applog.log("打开发行版页面失败（忽略）：%s" % e)
 
     # ---------------------------------------------------------------- 联系图标
     # v1.33.1（反馈 3）：github / bilibili / weibo 三枚改为**真实品牌图形** ——
@@ -3557,6 +4609,21 @@ class MainWindow(QMainWindow):
         self._apply_default_geometry()
         self._nav = []
         self._nav_i = -1
+        # v2.1.2（反馈 30-1）：**页面滚动位置的记忆**。
+        # `_nav` 里存的是构建器闭包（函数不能挂属性），所以位置另存一张表，键是
+        # 导航下标；`_shown_nav_i` 是「当前屏幕上这一页对应哪一条」—— 必须单独记，
+        # 因为 `_back()` 会**先**把 `_nav_i` 减一再调 `go()`，那时 `_nav_i` 已经指向
+        # 上一页了，直接拿它当键会把详情页的位置写进列表页的槽位。
+        self._nav_state = {}
+        # v2.1.6：**按「页面构建器」记忆滚动位置**（键是构建器身份，不是导航下标）。
+        # 为什么必须加这一层：v2.1.2 的 `_nav_state` 只在 `push=False`（前进/后退按钮）
+        # 时被读回，而**点侧栏走的是 push=True** —— 于是「滚到 3600 → 点别处 → 点回来」
+        # 位置直接归零。真机取证（`LMC_DEBUG_SCROLL=1`）：`SCROLL remember ... 3600`
+        # 有记录，`SCROLL restore` 一条都没有，回来时 value 从 60 重新开始。
+        # 用户视角就是「向下滚了一段，回来又退回去了」，且 v2.1.2 那次修了等于没修。
+        self._scroll_memo = {}
+        self._page_builder_key = None
+        self._shown_nav_i = -1
         self._backdrop_info = {}
         self._selected_card = None
         self._lib_counts = {}          # 媒体库 -> 影片总数（侧边栏名称后显示，v1.14.0）
@@ -3579,7 +4646,8 @@ class MainWindow(QMainWindow):
         self._refresh_stats()
         self.go(self._view_home)
         self._start_bg_task()
-        self._apply_appearance()
+        # v2.2.2：建窗期间**不做** DWM 那一步（要真建 HWND，121ms）—— 交给 showEvent 之后。
+        self._apply_appearance(dwm=False)
         # v1.35.0（需求 1）：若用户在「AI引擎设置」开了「自动拉起 Ollama」，
         # 启动后异步尝试拉起本机 Ollama（后台线程，不卡启动；没装则静默失败）。
         QTimer.singleShot(2500, self._maybe_autostart_ollama)
@@ -3624,8 +4692,15 @@ class MainWindow(QMainWindow):
         t = threading.Thread(target=_run, daemon=True)
         t.start()
 
-    def _apply_appearance(self):
-        """重载样式表 + 应用/关闭系统模糊（磨砂玻璃）。"""
+    def _apply_appearance(self, dwm=True):
+        """重载样式表 + 应用/关闭系统模糊（磨砂玻璃）。
+
+        v2.2.2（0163 路线 2）：`dwm=False` 时**跳过** `backdrop.apply_plain_dark`。
+        那一步会强制 `winId()` 真建 HWND（实测 **121ms**），而 `__init__` 里做它纯属白花：
+        `showEvent` 里已经排了一次 `_apply_appearance`，窗口映射之后再设 DWM 属性效果一样、
+        而且更保险（圆角/深色标题栏在 HWND 真实存在后才生效）。
+        """
+
         s = cfg.get_settings()
         load_style(QApplication.instance() or QApplication([]), s.appearance)
         # v1.25.0（反馈 5）：换了高亮色之后，当前已选中卡片的外发光也要立刻跟着换
@@ -3635,6 +4710,9 @@ class MainWindow(QMainWindow):
             self._apply_card_glow(sel)
         self._apply_veil(s.appearance)
         self._apply_opacity()
+        if not dwm:
+            # 建窗期间跳过（见 docstring）；showEvent 里那次会把 `_backdrop_done` 置真。
+            return self._backdrop_info
         if os.environ.get("LMC_NO_BACKDROP") == "1":
             self._backdrop_info = {"ok": False, "method": "none", "detail": "disabled"}
             return self._backdrop_info
@@ -3684,6 +4762,185 @@ class MainWindow(QMainWindow):
         if not getattr(self, "_backdrop_done", False):
             self._backdrop_done = True
             QTimer.singleShot(0, self._apply_appearance)
+
+    # ---------- v2.1.9（反馈 2）：封面预载入 ----------
+    def schedule_prefetch_covers(self, delay_ms=900):
+        """把「封面预载入」排到主窗完全露出来之后（不占启动时间）。
+
+        用一个 parent=self 的单次 `QTimer`（窗口关了就不会再触发；也避免
+        `QTimer.singleShot` 的 lambda 被 GC 后静默失效）。
+        """
+        try:
+            t = getattr(self, "_cover_prefetch_timer", None)
+            if t is None:
+                t = QTimer(self)
+                t.setSingleShot(True)
+                t.timeout.connect(self.prefetch_wall_covers)
+                self._cover_prefetch_timer = t
+            t.start(max(200, int(delay_ms)))
+        except Exception as e:
+            try:
+                applog.log("[预载入] 排程失败（忽略）：%s" % e)
+            except Exception:
+                pass
+
+    # ---------- v2.2.1（反馈 2）：每小时查一次新版本 ----------
+    def schedule_update_check(self, interval_ms=3600000):
+        """启动查一次 + 每小时后台查一次 GitHub 发行版（`zouzuo1994321/LumaCrate`）。
+
+        三条铁律都落在 `update_check` 里，这里只负责「到点了踢一脚」：
+        · **主线程永不联网** —— 联网只在模块内的 daemon 线程，定时器本身不做 I/O；
+        · **失败静默** —— 连不上是常态，不弹框、不刷日志；关于页打开时若拿不到，
+          只显示「暂时连不上 GitHub」；
+        · **必须带缓存** —— 成功 1 小时 / 失败 30 分钟，`refresh_async` 自己按挂钟判断，
+          所以这里即使被误触发也不会真的去打 API。
+
+        结论只更新模块级缓存 + 推一个 Qt 信号；关于页读缓存渲染，不参与任何请求。
+        """
+        try:
+            upd.prime_async(ver.VERSION)
+            t = getattr(self, "_update_timer", None)
+            if t is None:
+                t = QTimer(self)
+                t.timeout.connect(lambda: upd.refresh_async(ver.VERSION))
+                self._update_timer = t
+            t.start(max(60000, int(interval_ms)))
+            applog.log("[版本检测] 已排程：启动查一次，之后每 %d 分钟一次"
+                       % max(1, int(interval_ms) // 60000))
+        except Exception as e:
+            try:
+                applog.log("[版本检测] 排程失败（忽略）：%s" % e)
+            except Exception:
+                pass
+
+    def prefetch_wall_covers(self, per=None):
+        """把「全部 / 最近播放 / 我的收藏 / 各媒体库」的**首屏封面**解码进 `_COVER_CACHE`。
+
+        v2.2.2（0163）：整个实现搬到 `preload.py`，因为预载入必须能在 `MainWindow`
+        **建出来之前**就开始（见那个模块顶部的实测数据：冷读 22~29 张/秒、加线程没用）。
+        这里保留同名方法只作为「外部触发点」（扫描完 / 改完媒体库 / 启动 900ms 后），
+        真正干活的是 `preload.start(force=True)`：它会重算计划，**已缓存的跳过**，
+        所以重复调用不会重复解码。
+        """
+        try:
+            import preload as preload_mod
+            preload_mod.start(force=True)
+            _p = preload_mod.progress()
+            applog.log("[预载入] 重排：%d/%d 张已就绪（%d 个页面）"
+                       % (_p["done"], _p["total"], _p["pages"]))
+        except Exception as e:
+            try:
+                applog.log("[预载入] 失败（忽略）：%s" % e)
+            except Exception:
+                pass
+
+    # ---------- v2.1.8（反馈 6）：启动画面期间预渲染首屏 ----------
+    def _prime_first_screen(self, widget):
+        """把新页的**第一批卡片**在切页那个事件里就建好（v2.1.8 反馈 6）。
+
+        网格的首批卡是 `QTimer.singleShot(0, _pump)` 排进事件循环的：页面先以
+        「空白网格」上屏、停一下、卡片再跳出来 —— 这就是反馈里「全部 / 媒体库
+        首屏有展示延迟」。这里在 `go()` 里同步补一批，全程不让出事件循环，
+        Qt 也就没有机会把那一帧空页面画出来，切过去直接是满的。
+
+        只补一批（`_pump` 自己按「够一屏」判断要不要继续），幂等。
+        虚拟化网格（「全部」/ 媒体库 / 演员库这些墙页走的正是它）只要滚动区已经挂上，
+        就直接算一轮窗口 —— 探针实测挂好之后窗口是 54 张卡、耗时个位数毫秒。
+        """
+        grid = getattr(widget, "lazy_grid", None)
+        if grid is None and widget is not None:
+            # 「全部」/ 媒体库这几种墙页返回的是**外层容器**（里面还有筛选条 + 滚动区），
+            # `lazy_grid` 挂在内层 —— 真机探针第一版就是在这里拿到 None 而空转。
+            found = widget.findChildren(LazyGrid)
+            grid = found[0] if found else None
+        if grid is None or getattr(grid, "_lmc_primed", False):
+            return
+        grid._lmc_primed = True
+        try:
+            if getattr(grid, "_virtual", False):
+                # 没有滚动区就没法算窗口（范围全是 0），交给它自己的排队逻辑
+                if getattr(grid, "_viewport", None) is not None:
+                    grid._render()
+            else:
+                grid._pump()
+        except Exception as e:
+            try:
+                applog.log("首屏预填充失败（忽略）：%s" % e)
+            except Exception:
+                pass
+
+    def prewarm_first_screen(self, rounds=2, budget_ms=2000):
+        """在启动画面还盖着窗口的时候，把当前页（首屏）的卡片真正建出来。
+
+        为什么需要这么做（用户原话：「启动后 全部 和 媒体库 的首屏会有展示延迟，
+        尝试在启动 logo 的时候预渲染首屏，做到无感加载」）：
+
+        卡片首批渲染是 `QTimer.singleShot(0, self._render)` 排进事件循环的，而
+        `main.py` 是 `win.show()` 之后**立刻** `fade_out(420ms)`。淡出动画的每一帧
+        都要事件循环，可 `_render()` 第一次要跑 SQL + 建 40~50 张卡（4.9 万片真机
+        实测 300~600ms），把事件循环整段占死 → 淡出卡在某一帧、窗口先露出来，
+        用户看到的就是「首屏先是空的、等一下才刷出来」。
+
+        这里把同一件事提到启动画面**完全不透明**的时候做，分两段：
+
+        ① 当前页挂着网格就同步跑一两轮 `_render()` / `_pump()`（最确定的一条路）；
+        ② 然后把事件队列排空 —— 启动页不一定有网格（默认是「首页」的轨道列表），
+           它的首次填充、滚动条挂载、换页留下的 `deleteLater` 同样排在队列里。
+           排到连续两趟都只花 <3ms 才算空，不白等预算。
+
+        淡出开始时首屏已经画好，用户看到的是「logo 一淡，片子就在那儿」。
+
+        返回做过的轮数（网格轮 + 队列趟；0 = 队列一开始就是空的）。
+        """
+        grid_rounds = 0
+        drained = 0
+        t0 = time.monotonic()
+        try:
+            app = QApplication.instance()
+            if app is None:
+                return 0
+            # ① 当前页挂着网格（「全部」/ 媒体库 / 演员库…）时，同步画两轮最确定。
+            page = self.stack.currentWidget()
+            grid = getattr(page, "lazy_grid", None)
+            if grid is None and page is not None:
+                found = page.findChildren(LazyGrid)
+                grid = found[0] if found else None
+            if grid is not None:
+                for _ in range(max(1, int(rounds))):
+                    app.processEvents()      # 布局 / 尺寸 / attach_scroll 先落地
+                    if grid._virtual:
+                        grid._render()
+                    else:
+                        grid._pump()
+                    app.processEvents()      # 把这一批真正画一帧
+                    grid_rounds += 1
+                    if (time.monotonic() - t0) * 1000.0 > budget_ms:
+                        break
+            # ② 再把事件队列**排空**。首屏还有别的东西同样是排队的（首页轨道的首次
+            #    填充、滚动条挂载、换页留下的 deleteLater）—— 当年卡片就是在这一步
+            #    跟淡出动画抢循环的。这一段对「启动页没有网格」的情形同样有效：
+            #    连续两趟都只花 <3ms 就算排空了，不会白等满预算。
+            idle = 0
+            while drained < 400 and (time.monotonic() - t0) * 1000.0 < budget_ms:
+                p0 = time.monotonic()
+                app.processEvents()
+                dt = (time.monotonic() - p0) * 1000.0
+                drained += 1
+                if dt < 3.0:
+                    idle += 1
+                    if idle >= 2:
+                        break
+                else:
+                    idle = 0
+            applog.log("[预渲染] 首屏 网格 %d 轮 / 队列 %d 趟 %.0f ms"
+                       % (grid_rounds, drained, (time.monotonic() - t0) * 1000.0))
+        except Exception as e:
+            # 预渲染只是「提前做同一件事」，任何异常都不该影响启动
+            try:
+                applog.log("[预渲染] 首屏失败（忽略）：%s" % e)
+            except Exception:
+                pass
+        return grid_rounds + drained
 
     def _apply_default_geometry(self):
         """默认 1920×1080，并按可用屏幕钳制 + 居中。"""
@@ -3745,7 +5002,7 @@ class MainWindow(QMainWindow):
         self._footer_lbl.installEventFilter(self._footer_link)
         sb.addPermanentWidget(self._footer_lbl, 1)     # stretch=1 → 左侧铺满、文字靠左
 
-        self._toast_lbl = QLabel("")
+        self._toast_lbl = QLabel("", self)
         self._toast_lbl.setObjectName("ToastNote")
         self._toast_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self._toast_lbl.setVisible(False)
@@ -3755,7 +5012,7 @@ class MainWindow(QMainWindow):
         #   进度条**不再另起一条** —— 用户截图标红的就是右边那条 BusyBar，要求「在进度条
         #   显示扫描进度」。所以扫描期间由扫描**独占**这条条子（见 _scan_own_busy）：
         #   否则影片墙的「载入中 / 缓存中」会和扫描百分比互相覆盖、数字来回跳。
-        self._scan_lbl = QLabel("")
+        self._scan_lbl = QLabel("", self)
         self._scan_lbl.setObjectName("ScanNote")
         self._scan_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self._scan_lbl.setVisible(False)
@@ -3784,7 +5041,9 @@ class MainWindow(QMainWindow):
 
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
-        self._toast_timer.timeout.connect(self._clear_toast)
+        # v2.1.1：走 force=False —— 只清「已经到期」的那条（见 _show_toast 的注释）
+        self._toast_timer.timeout.connect(lambda: self._clear_toast(force=False))
+        self._toast_deadline = 0.0
         self.toast_requested.connect(self._show_toast)  # 跨线程发信号 → 自动排队回主线程
 
     # ---------- 状态栏进度条（v1.46.4）----------
@@ -3960,12 +5219,28 @@ class MainWindow(QMainWindow):
                 return
             self._toast_lbl.setText(msg)
             self._toast_lbl.setVisible(True)
-            self._toast_timer.start(max(800, int(ms)))
+            life = max(800, int(ms))
+            # v2.1.1：记下「这条应该什么时候下线」。单发定时器的 timeout **一旦进了事件
+            # 队列就撤不回来** —— `start()` 只能改下一次，已经排队的旧 timeout 照样会投递：
+            #   · 上一条 toast 的 timeout 还没被处理（主线程正忙于扫描/建卡）时又弹新的；
+            #   · 或者窗口首次 show 后那次 `processEvents()` 一跑就是几百毫秒。
+            # 两种情况下，旧 timeout 都会把**刚弹出来的新消息**立刻抹掉，观感是
+            # 「消息闪一下就没了」。所以清空要按「到期时间」判，见 `_clear_toast`。
+            self._toast_deadline = time.monotonic() + life / 1000.0
+            self._toast_timer.start(life)
         except Exception:
             pass
 
-    def _clear_toast(self):
+    def _clear_toast(self, force: bool = True):
+        """清空右下临时消息。`force=False` 时只清**已经到期**的那条。"""
         try:
+            if not force:
+                left = getattr(self, "_toast_deadline", 0.0) - time.monotonic()
+                if left > 0.05:
+                    # 还没到期：说明这是**上一条**留下的陈旧 timeout → 重新武装，
+                    # 否则单发定时器已经用掉，这条消息会永远留在状态栏上。
+                    self._toast_timer.start(int(left * 1000))
+                    return
             self._toast_lbl.setText("")
             self._toast_lbl.setVisible(False)
         except Exception:
@@ -4110,6 +5385,7 @@ class MainWindow(QMainWindow):
 
     def _new_library(self):
         """新建媒体库：名称 / 类型 / 文件夹全部由用户自己填（软件不再自带任何库）。"""
+        _SD, LibraryEditDialog = _ui_settings()
         dlg = LibraryEditDialog(self, {"name": "", "kind": "混合", "paths": []},
                                 title="新建媒体库")
         if dlg.exec() != QDialog.Accepted:
@@ -4132,6 +5408,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "已创建", f"媒体库「{name}」已创建。\n{tip}")
 
     def _edit_library(self, lib):
+        _SD, LibraryEditDialog = _ui_settings()
         dlg = LibraryEditDialog(self, lib)
         if dlg.exec() != QDialog.Accepted:
             return
@@ -4283,20 +5560,274 @@ class MainWindow(QMainWindow):
         self.search.setFocus(); self.search.selectAll()
 
     # ---------- 导航 ----------
-    def go(self, builder, push=True):
-        # v1.46.1：切页时收起残留的悬停提示（tooltip 是独立顶层窗口，
+    #: 这些类的竖向滚动条属于「控件内部编辑区」，不代表用户浏览到哪了。
+    _SCROLL_SKIP = ("QComboBox", "QTextEdit", "QPlainTextEdit", "QAbstractItemView")
+
+    def _page_bars(self, page):
+        """列出这一页里「用户真有可能在滚」的竖向滚动条（顺序稳定，重建前后一致）。
+
+        为什么不能只用 `page.verticalScrollBar()`：**首页根本不是 QScrollArea** ——
+        `_view_home()` 直接把 `HomeListView` 交给 `go()`，真正在滚的是它内部的
+        `QTableWidget`。旧写法在那一页上 `page.verticalScrollBar()` 抛 AttributeError
+        被 `except` 吞掉 → `_remember_scroll` 静默返回，位置记忆对首页完全没生效
+        （v2.1.2 真机验收当场发现：首页是列表视图，恰好是用户最常滚的那一页）。
+        影片墙那种 `_page()` 包出来的 QScrollArea 仍是第 0 项，与网格恢复路径一致。
+        """
+        out = []
+        if page is None:
+            return out
+        cands = []
+        try:
+            if isinstance(page, QAbstractScrollArea):
+                cands.append(page)
+            cands += page.findChildren(QAbstractScrollArea)
+        except RuntimeError:
+            return out
+        for w in cands:
+            try:
+                sb = w.verticalScrollBar()
+            except Exception:
+                continue
+            if sb is None:
+                continue
+            name = type(w).__name__
+            if name in self._SCROLL_SKIP:
+                continue
+            out.append((name, sb))
+        return out
+
+    def _mark_scroll(self, page, key):
+        """给页面打上「滚动位置记忆」的**语义键**（v2.1.6）。
+
+        为什么不用构建器身份：`_nav_builders()` 每次点击都会新建一层 lambda，
+        `id()` 每次都不同（真机日志实测 ...874016 / ...288224），拿它做键永远命中不了。
+        语义键则由页面自己决定 —— 同一个「全部」页永远同一个键，改了排序/筛选键就变
+        （那本来就该回到顶部）。
+        """
+        try:
+            page._lmc_scroll_key = key
+        except Exception:
+            pass
+        return page
+
+    def _remember_scroll(self):
+        """把**当前显示这一页**的滚动位置记到它对应的导航条目上（v2.1.2 反馈 30-1）。
+
+        用 `_shown_nav_i` 而不是 `_nav_i`：`_back()` 是先减下标再调 `go()` 的，
+        那一刻 `_nav_i` 已经指向目标页了。位置为 0 就不占槽位（等于「回到顶部」）。
+        """
+        i = getattr(self, "_shown_nav_i", -1)
+        if i < 0:
+            return
+        try:
+            page = self.stack.currentWidget()
+        except Exception:
+            return
+        if page is None:
+            return
+        bars = []
+        seen = {}
+        for name, sb in self._page_bars(page):
+            # ⚠ 记账**不能**用「全局下标」：`_page_bars()` 的顺序随对象树漂移 ——
+            # 首页一旦选中过一行，右侧详情面板会按需构建出 HeroView / QScrollArea /
+            # StillStrip 三个滚动区，表格的下标就从 0 变成 3；返回时新建的页面还没
+            # 选中任何行，下标仍是 0/1/2，键对不上 → 一次 setValue 都不会执行
+            # （真机实测：`want={3: 600} got={}` 重试 50 次后放弃，位置丢失）。
+            # 改用「类名 + 同类内序号」，与树的绝对位置无关。
+            ordi = seen.get(name, 0)
+            seen[name] = ordi + 1
+            try:
+                v = int(sb.value())
+            except Exception:
+                v = 0
+            if v > 0:
+                bars.append((name, ordi, v))
+        try:
+            if bars:
+                # `v` 保留成最外那根的值：网格页靠它调 `LazyGrid.scroll_to()`
+                self._nav_state[i] = {"v": bars[0][2], "bars": bars}
+            else:
+                self._nav_state.pop(i, None)
+        except Exception:
+            pass
+        # v2.1.6：同时按「页面语义键」记一份 —— 侧栏点击（push=True）回来时靠它还原。
+        # ⚠ 不能用 builder 身份做键：`_nav_builders()` 每次点击都**新建** lambda
+        #   （真机日志实测两次点击的 id 不同：...874016 / ...288224），键根本不稳。
+        try:
+            bk = getattr(page, "_lmc_scroll_key", None)
+            if bk is not None:
+                if bars:
+                    self._scroll_memo[bk] = bars
+                else:
+                    self._scroll_memo.pop(bk, None)
+        except Exception:
+            pass
+        if os.environ.get("LMC_DEBUG_SCROLL"):
+            # 只在排查时开：`set LMC_DEBUG_SCROLL=1` 后跑真机，能把「离开时到底记了什么」
+            # 写进 app.log（真机没有控制台，位置记忆这类跨页状态只能靠日志取证）。
+            applog.log("SCROLL remember i=%s key=%s page=%s bars=%s"
+                       % (i, getattr(page, "_lmc_scroll_key", None),
+                          type(page).__name__, bars))
+
+    def _restore_scroll(self, page, state):
+        """把记下的位置还给刚建好的页面（v2.1.2 反馈 30-1）。"""
+        if os.environ.get("LMC_DEBUG_SCROLL"):
+            applog.log("SCROLL restore page=%s state=%s"
+                       % (type(page).__name__ if page is not None else None, state))
+        if not state or page is None:
+            return
+        bars = list(state.get("bars") or [])
+        if not bars:
+            v = int(state.get("v") or 0)
+            if v > 0:
+                bars = [("", 0, v)]
+        if not bars:
+            return
+        grid = None
+        try:
+            grid = page.findChild(LazyGrid)
+        except Exception:
+            grid = None
+        if grid is not None:
+            # 网格页：交给网格 —— 它要用这个偏移算渲染窗口（卡片一次就位不闪），并在
+            # 滚动条的 range 就绪后把 value 同步过去（`setValue` 会被夹回 0，见 scroll_to）。
+            # 记录里的第一根就是页面那层 QScrollArea（`bars[0]` 取的是遍历序第一根非零）。
+            grid.scroll_to(int(bars[0][2]))
+            return
+        self._restore_bars(page, bars)
+
+    def _restore_bars(self, page, bars):
+        """非网格页：反复 `setValue` 直到滚动条的 range 撑开。
+
+        首页表格的行数是**取数之后**才设的（`QTableWidget` 先 0 行，读到总数再撑开
+        5 万行），所以一次 `setValue` 必然被夹回 0 —— 与网格是同一个坑。这里在
+        ~2.0s 内重试，全部落位就提前收手，绝不粘住用户的滚动。
+
+        目标按「类名 + 同类内序号」匹配（见 `_remember_scroll` 的注释）；万一结构
+        变化到一根都对不上，而记录只有一根，就退化为「取 range 最大的那根」——
+        首页那种页面上它就是那张表，绝不会错认成表头（max=0）或右侧详情（max 很小）。
+        """
+        want = [(str(n), int(o), int(v)) for n, o, v in bars]
+        _dbg = bool(os.environ.get("LMC_DEBUG_SCROLL"))
+
+        def collect():
+            m = {}
+            seen = {}
+            for name, sb in self._page_bars(page):
+                o = seen.get(name, 0)
+                seen[name] = o + 1
+                m[(name, o)] = sb
+            return m
+
+        def step(left):
+            if left <= 0:
+                if _dbg:
+                    applog.log("SCROLL restore GIVEUP left=0 want=%s" % (want,))
+                return
+            if not _qt_alive(page):
+                if _dbg:
+                    applog.log("SCROLL restore ABORT page gone want=%s" % (want,))
+                return
+            avail = collect()
+            got = {}
+            pairs = [((n, o), v) for n, o, v in want]
+            targets = [(k, v) for k, v in pairs if k in avail]
+            if not targets and len(want) == 1:
+                # 兜底：结构漂移导致一根都对不上 → 取 range 最大的那根
+                big = None
+                for _k, sb in avail.items():
+                    try:
+                        mx = int(sb.maximum())
+                    except Exception:
+                        mx = 0
+                    if mx > 0 and (big is None or mx > big[0]):
+                        big = (mx, sb)
+                if big is not None:
+                    targets = [(("~max", 0), want[0][2])]
+                    avail = {("~max", 0): big[1]}
+            for k, wv in targets:
+                try:
+                    avail[k].setValue(wv)
+                    got[k] = int(avail[k].value())
+                except RuntimeError:
+                    return
+                except Exception:
+                    continue
+            if all(got.get(k, -1) == wv for k, wv in targets) and len(targets) == len(want):
+                if _dbg:
+                    applog.log("SCROLL restore OK got=%s left=%s" % (got, left))
+                return                      # 全部落位，交还控制权
+            if _dbg and left % 10 == 0:
+                applog.log("SCROLL restore retry left=%s want=%s got=%s keys=%s"
+                           % (left, want, got, sorted(avail.keys())))
+            QTimer.singleShot(40, lambda: step(left - 1))
+
+        step(50)                            # ≈ 50 × 40ms = 2.0s
+
+    def _trim_nav_state(self):
+        """导航被截断（点了新入口）时，丢掉越界的旧位置记录。"""
+        n = len(self._nav)
+        for k in [k for k in self._nav_state if k >= n]:
+            self._nav_state.pop(k, None)
+
+    def _reactivate_page(self, widget):
+        """让「被复用的老页面」自己判断要不要刷新（v2.1.4）。
+
+        页面只要实现 `on_reactivate()` 就会被调用；没实现的（绝大多数页面每次都是
+        新建的）走这里直接返回。**异常一律吞掉并记日志** —— 刷新失败绝不能把
+        导航搞崩（v1.27.0 的教训：切页路径上抛异常 = 界面卡死在旧页）。
+        """
+        fn = getattr(widget, "on_reactivate", None)
+        if not callable(fn):
+            return
+        try:
+            fn()
+        except RuntimeError:
+            pass
+        except Exception as e:
+            try:
+                applog.log("页面重新激活失败：%s: %s" % (type(e).__name__, e), "error")
+            except Exception:
+                pass
+
+    def go(self, builder, push=True):        # v1.46.1：切页时收起残留的悬停提示（tooltip 是独立顶层窗口，
         # 页面被替换后它不会自己消失，看起来就像"切页弹了个窗"）
         try:
             from PySide6.QtWidgets import QToolTip
             QToolTip.hideText()
         except Exception:
             pass
+        # v2.1.2（反馈 30-1）：离开之前先把当前页滚到哪了记下来（在旧页被销毁前）。
+        self._remember_scroll()
         widget = builder()
         if widget is None:      # 构建器返回空（例如内部已自行跳转）时直接忽略，避免 addWidget(None) 崩溃
             return
+        # v2.1.6：页面自己带的「位置记忆键」（语义键，与构建器闭包无关）
+        _skey = getattr(widget, "_lmc_scroll_key", None)
         old = self.stack.currentWidget()
+        if widget is old:
+            # v2.1.4：同一个页面被重新导航（再点一次侧栏「首页」）。
+            # 压测发现首页每次重建要 607ms（其中 589ms 是 `search_media(limit=100000)`），
+            # 而重建后的内容与上一份**一模一样**。这里直接复用，交给页面自己的
+            # `on_reactivate()` 判断要不要刷数据（数据没变时首页只要 ~3ms）。
+            self._reactivate_page(widget)
+            self.stack.setCurrentWidget(widget)
+            if push and not (self._nav and self._nav[self._nav_i] == builder):
+                self._nav = self._nav[:self._nav_i + 1]
+                self._nav.append(builder)
+                self._nav_i = len(self._nav) - 1
+                self._trim_nav_state()
+            self._shown_nav_i = self._nav_i
+            self._update_nav_buttons()
+            return
         self.stack.addWidget(widget)
         self.stack.setCurrentWidget(widget)
+        self._reactivate_page(widget)   # 复用的老页面 → 让它自己判断是否刷新（新建的无副作用）
+        # v2.1.8（反馈 6）：新页**第一次上屏前**就把第一批卡片建出来 ——
+        # 否则用户看到的是「空页面 → 停一下 → 卡片跳出来」，正是他说的
+        # 「首屏会有展示延迟」。这里全程不让出事件循环，Qt 也就没有机会
+        # 把那一帧空页面画出来。
+        self._prime_first_screen(widget)
         if old:
             # v1.46.2：removeWidget 只是"摘出栈"，不会隐藏也不会销毁 ——
             # 被摘下的页面会变成**无父顶层窗口**（用户截到的那个空白「流明盒」小窗）。
@@ -4304,13 +5835,31 @@ class MainWindow(QMainWindow):
             try:
                 old.hide()
                 old.setParent(None)
-                old.deleteLater()
+                # v2.1.4：标了 `_LMC_KEEP` 的页面（首页）**不销毁**，留着下次直接复用。
+                # 它已经被 setParent(None) 摘干净，不占 stack、不显示，只是 Python 对象活着。
+                if not getattr(old, "_LMC_KEEP", False):
+                    old.deleteLater()
             except RuntimeError:
                 pass
         if push:
             self._nav = self._nav[:self._nav_i + 1]
             self._nav.append(builder)
             self._nav_i = len(self._nav) - 1
+            self._trim_nav_state()
+            # v2.1.6：**侧栏点击也要还原位置**。v2.1.2 只在 push=False 那一支
+            # 调 `_restore_scroll`，于是用侧栏切来切去时位置永远是 0 —— 用户滚下去
+            # 再点回来就"退回去了"，这正是反复报「向下滚动会回退」的真身。
+            _memo = self._scroll_memo.get(_skey) if _skey is not None else None
+            if _memo:
+                self._restore_scroll(widget, {"bars": _memo})
+        else:
+            # 前进 / 后退：优先用页面语义键的记忆，退化时才用导航下标
+            _memo = self._scroll_memo.get(_skey) if _skey is not None else None
+            if _memo:
+                self._restore_scroll(widget, {"bars": _memo})
+            else:
+                self._restore_scroll(widget, self._nav_state.get(self._nav_i))
+        self._shown_nav_i = self._nav_i
         self._update_nav_buttons()
 
     def _back(self):
@@ -4421,21 +5970,38 @@ class MainWindow(QMainWindow):
         return LazyGrid(lambda off, lim: self._crewed(items[off:off + lim]),
                         self._poster_card, len(items), kind="media", virtual=True)
 
-    def _wall_page(self, title, base=None, unit="部"):
+    def _wall_page(self, title, base=None, unit="部", sort=None, asc=None,
+                   filters=None, persist=True, on_total=None):
         """影片墙：**分页读取 + 增量渲染 + 筛选 + 排序**（v1.14.0，反馈 1/2/3/4/8）。
 
         数据在 SQL 层分页/筛选/排序（不再把整库读进内存），标题后缀显示该库总数，
         网格顶部实时显示读取进度。
+
+        v2.1.1（反馈 27）：新增 `sort / asc / filters / persist` 四个可选参数，让**顶栏搜索
+        结果页**也复用这套真分页 —— 原来 `_do_search()` 走 `db.search_media(kw, ...)` 不传
+        limit，吃的是函数默认 `limit=500`：「パンスト」命中 2339 条，界面只渲染前 500 条且
+        没有任何「还有更多」的提示，用户滚到底看到 `DLDSS-484`（正好是第 500 行）就以为
+        搜完了。搜索页传 `persist=False`：在搜索页改排序/筛选**不写** `wall_prefs`，
+        否则搜一次就把影片墙自己的排序偏好改掉。
+        `sort/asc/filters` 为 None 时才读偏好；传了值就以参数为准（搜索页翻排序用）。
+        `on_total(total)` 在总数算好后回调一次 —— 搜索页用它报「搜索到 N 条」，
+        免得为了一个 toast 在页面里再跑一遍 `count_media`（关键词是 `%kw%` 全表 LIKE，
+        5 万片要 ~120ms，白等一次很可惜）。
         """
         self.set_backdrop(None)
         s = cfg.get_settings()
         prefs = s.wall_prefs or {}
-        user_filters = dict(prefs.get("filters") or {})
-        # 基础条件（媒体库 / 收藏页 / 合集页）**最后**覆盖，保证页面语义不被筛选条改写
+        if filters is None:
+            filters = prefs.get("filters") or {}
+        user_filters = dict(filters)
+        # 基础条件（媒体库 / 收藏页 / 合集页 / 搜索关键词）**最后**覆盖，
+        # 保证页面语义不被筛选条改写
         filt = dict(user_filters)
         filt.update(base or {})
-        sort = prefs.get("sort") or "sort_title"
-        asc = bool(prefs.get("asc", True))
+        if sort is None:
+            sort = prefs.get("sort") or "sort_title"
+        if asc is None:
+            asc = bool(prefs.get("asc", True))
 
         bar = FacetBar(sort, asc, user_filters,
                        open_=bool(prefs.get("facet_open", False)),
@@ -4448,6 +6014,11 @@ class MainWindow(QMainWindow):
             return self._crewed(rows)
 
         total = db.count_media(top_only=True, **filt)
+        if on_total is not None:
+            try:
+                on_total(total)
+            except Exception:
+                pass
         # v1.46.0：影片墙走窗口化渲染（10 万条也只建可视区 ±2 行）
         # v1.46.13（反馈 2）：count_fn 供扫描中「就地刷新」重新取总数（新片一进来 N 就变）
         grid = LazyGrid(fetch, self._poster_card, total, kind="media", unit=unit,
@@ -4457,12 +6028,19 @@ class MainWindow(QMainWindow):
         if random_mode:
             def reshuffle():
                 db.reshuffle()             # 换种子 → 同一筛选条件下重新洗牌
-                self._replace_current(lambda: self._wall_page(title, base, unit))
+                self._replace_current(lambda: self._wall_page(
+                    title, base, unit, sort=sort, asc=asc,
+                    filters=user_filters, persist=persist))
             grid.refresh_requested.connect(reshuffle)
 
         def rebuild():
-            cfg.get_settings().set_wall_prefs(bar.sort(), bar.asc(), bar.filters())
-            self._replace_current(lambda: self._wall_page(title, base, unit))
+            if persist:
+                cfg.get_settings().set_wall_prefs(bar.sort(), bar.asc(), bar.filters())
+            # v2.1.1：把当前排序/筛选**显式**带进新页面 —— persist=False 时（搜索页）
+            # 偏好里没有这些值，不带就会「点了排序看上去没反应」。
+            self._replace_current(lambda: self._wall_page(
+                title, base, unit, sort=bar.sort(), asc=bar.asc(),
+                filters=bar.filters(), persist=persist))
 
         bar.changed.connect(rebuild)
         # v1.17.0：展开 / 收缩筛选面板只记偏好，不重建列表（避免无谓地重新取数）
@@ -4495,16 +6073,37 @@ class MainWindow(QMainWindow):
         v.addWidget(hint)
         page = self._page(f"{title}（{total} {unit}）", w)
         page.title_tpl = (title, unit)     # v1.46.13：扫描中就地更新「（N 部）」用
-        return page
+        # v2.1.6：位置记忆键。**必须带上排序/筛选/基础条件** —— 改了其中任何一项，
+        # 页面内容就是另一批片子，还还原旧偏移只会让人看到「莫名其妙的位置」。
+        try:
+            _kb = json.dumps(base or {}, sort_keys=True, default=str)
+            _kf = json.dumps(user_filters or {}, sort_keys=True, default=str)
+        except Exception:
+            _kb, _kf = repr(base), repr(user_filters)
+        return self._mark_scroll(page, ("wall", str(title), _kb, str(sort), bool(asc), _kf))
 
     def _view_home(self):
         self.set_backdrop(None)
-        return HomeListView(on_open_actor=self._open_actor, on_open_media=self._open_media,
+        # v2.1.4：首页实例缓存。压测实测「每次切回首页」要 607ms（589ms 是
+        # `search_media(limit=100000)`），而内容往往一模一样。这里留一份复用，
+        # 由 `HomeListView.on_reactivate()` 按 db 的写纪元判断要不要真重读。
+        # 探活用 `objectName()`（C++ 侧已析构时抛 RuntimeError），不要用 isVisible
+        # —— 页面在后台时本来就是 hidden。
+        page = getattr(self, "_page_home", None)
+        if page is not None:
+            try:
+                page.objectName()
+                return page
+            except RuntimeError:
+                self._page_home = None
+        page = HomeListView(on_open_actor=self._open_actor, on_open_media=self._open_media,
                             on_hover_media=self._backdrop_from_media,
                             on_changed=self._refresh_stats,
                             on_open_actors=lambda: self.go(self._view_actors),
                             on_person_replaced=lambda old, new: self._after_person_replaced(old, new),
                             on_bulk_action=self._home_bulk)
+        self._page_home = page
+        return page
 
     def _backdrop_from_media(self, m):
         """鼠标选到哪部作品，磨砂底衬就用它的剧照。"""
@@ -4724,7 +6323,8 @@ class MainWindow(QMainWindow):
         return ok, failed
 
     def _view_recent(self):
-        return self._page("最近播放 / 最近添加", self._grid(db.recent(60)))
+        return self._mark_scroll(
+            self._page("最近播放 / 最近添加", self._grid(db.recent(60))), ("recent",))
 
     def _view_favorites(self):
         return self._wall_page("我的收藏", {"favorite": True})
@@ -4796,7 +6396,7 @@ class MainWindow(QMainWindow):
         hint.setStyleSheet("color:#a1a1aa;font-size:11px;")
         hint.setWordWrap(True)
         v.addWidget(hint)
-        return self._page(f"文件夹（{len(entries)}）", w)
+        return self._mark_scroll(self._page(f"文件夹（{len(entries)}）", w), ("folders",))
 
     def _open_folder(self, path, name):
         """点文件夹卡片 → 只看该目录下的影片（在 SQL 层按 file_path 前缀筛）。"""
@@ -4861,6 +6461,11 @@ class MainWindow(QMainWindow):
 
         # **必须分页**：真机有 7000+ 个合集，一次性建 7000 张卡会直接把界面卡死
         # （v1.24.0 离屏冒烟里就是这么被 SIGTERM 掉的）。走 LazyGrid，每批 48 张。
+        # v2.2.1（反馈 1）：改成**窗口化渲染 + 不铺满**，与「文件夹」页同一套观感 ——
+        #   原来 `virtual=False` + `kind="folder"`（固定 6 列）+ 铺满，实测列间距 **87px**、
+        #   一屏只放得下 6 列；文件夹页是 FlowLayout「按宽度算列 + 间距 14」的 9 列。
+        #   虚拟化后列数由宽度算（1920 窗口 → 9 列），卡片左对齐、间距 12，
+        #   8000 个合集也只建可视区那几十张卡。
         posters = db.collection_posters([n for n, _c in cols])
 
         def fetch(off, lim):
@@ -4874,17 +6479,18 @@ class MainWindow(QMainWindow):
             card.setToolTip(f"{name}\n共 {n} 部\n点击进入该合集的影片墙")
             return card
 
-        grid = LazyGrid(fetch, make, len(cols), kind="folder", batch=48, unit="个")
+        grid = LazyGrid(fetch, make, len(cols), kind="folder", batch=48, unit="个",
+                        virtual=True, spread=False)
         w = QWidget(); v = QVBoxLayout(w); v.setSpacing(12)
         w.lazy_grid = grid
         v.addWidget(grid)
         hint = QLabel("提示：每个合集一张卡片，封面由该合集前 2 部作品的海报拼贴而成；"
                       "点卡片进入该合集的影片墙（与「我的收藏」同一套分页 / 筛选 / 排序）。"
-                      "合集较多时按批加载，滚动到接近底部自动继续。")
+                      "合集较多时只渲染可视区，滚动即可浏览。")
         hint.setStyleSheet("color:#a1a1aa;font-size:11px;")
         hint.setWordWrap(True)
         v.addWidget(hint)
-        return self._page(f"合集（{len(cols)}）", w)
+        return self._mark_scroll(self._page(f"合集（{len(cols)}）", w), ("collections",))
 
     def _view_directors(self):
         """导演库（v1.24.0 反馈 10）：参考演员库，但**不显示**生日 / 出生地 / 身高 / 胸围 / 三围。
@@ -4933,7 +6539,7 @@ class MainWindow(QMainWindow):
         self._people_builder = self._view_directors
         page = self._page(f"导演库（共 {total} 位）", w)
         # v1.31.0（反馈 1）：撤销 v1.30.0 的 A-Z 索引条，直接返回原页面
-        return page
+        return self._mark_scroll(page, ("directors", sort, bool(asc), repr(sorted(filt.items()))))
 
     # ---------- 智能推荐（v1.24.0 反馈 8） ----------
     def _view_smart(self, force=False):
@@ -5452,7 +7058,8 @@ class MainWindow(QMainWindow):
         self._people_builder = self._view_actors
         page = self._page(f"演员库（共 {total} 位）", w)
         # v1.31.0（反馈 1）：撤销 v1.30.0 的 A-Z 索引条，直接返回原页面
-        return page
+        # v2.1.6：位置记忆键（改了排序/筛选就是另一批人，不该还原旧偏移）
+        return self._mark_scroll(page, ("actors", sort, bool(asc), repr(sorted(filt.items()))))
 
     # ---------- 卡片选中（强调色流光 + 外发光，全局唯一） ----------
     def _select_card(self, card):
@@ -5706,15 +7313,40 @@ class MainWindow(QMainWindow):
 
     # ---------- 动作 ----------
     def _do_search(self):
-        kw = self.search.text().strip()
-        person = None
-        if "@" in kw:
-            kw, person = kw.split("@", 1)
-            kw = kw.strip(); person = person.strip()
-        items = db.search_media(kw, person=person, top_only=True)
-        title = f"搜索：{self.search.text().strip() or '（空）'}"
-        self.go(lambda: self._page(title, self._grid(items)))
-        self._toast(f"搜索到 {len(items)} 条结果")
+        """顶栏搜索 → **结果页**（v2.1.1，反馈 27 修「搜不全」）。
+
+        原来的坑：这里调 `db.search_media(kw, person=..., top_only=True)` **不传 limit**，
+        吃的是 `database.search_media()` 的默认 `limit=500`，然后 `_grid(items)` 把 500 条
+        一次性塞进内存网格 —— 于是：
+          · 「パンスト」真实命中 **2339** 条，界面只渲染前 500 条；
+          · 没有任何「还有 1315 条」的提示，滚动条也到底了，用户看到最后一张是
+            `DLDSS-484`（按标题排序的第 500 行）就以为搜索完成。
+        现在改走 `_wall_page()` 那条**真分页**链路：`offset/limit` 下推到 SQL +
+        `count_media()` 取真总数写进标题「（N 部）」+ 滚到底自动续载 + 可排序筛选。
+        `persist=False` 保证在搜索页调排序不会污染影片墙的偏好。
+        """
+        raw = self.search.text().strip()
+        kw, person = raw, None
+        if "@" in raw:
+            kw, person = raw.split("@", 1)
+            kw = kw.strip()
+            person = person.strip() or None
+        # keyword / person 都是 search_media() 与 count_media() 的显式形参，
+        # 放进 base 后由 _wall_page 的 **filt 直接绑过去，两边条件完全一致。
+        base = {"keyword": kw}
+        if person:
+            base["person"] = person
+        title = f"搜索：{raw or '（空）'}"
+        # 总数在页面里算（`on_total`）→ 只扫一遍全表；数出来了再报「搜索到 N 条」
+        # `filters={}`：搜索**不继承**影片墙上残留的筛选（否则用户在影片墙筛了「2020 年」，
+        # 再来搜关键词，结果只出 2020 年的，还会把命中数算成 0 —— 语义与旧版一致：
+        # 顶栏搜索就是在**全库**里按关键词找）。
+        # `sort/asc` 也**显式给死**：影片墙的偏好可能是「随机」，而搜索结果按随机排
+        # 既难找、又让「第几页」变得不可预期。旧版 `search_media()` 用的就是
+        # `sort_title` 升序，这里保持同一条；用户仍可在结果页自己换排序（不写偏好）。
+        self.go(lambda: self._wall_page(
+            title, base, sort="sort_title", asc=True, filters={}, persist=False,
+            on_total=lambda n: self._toast(f"搜索到 {n} 条结果")))
 
     def _scan(self):
         root = QFileDialog.getExistingDirectory(self, "选择媒体库根目录")
@@ -5858,6 +7490,7 @@ class MainWindow(QMainWindow):
                     return
             except RuntimeError:            # C++ 对象已销毁
                 pass
+        SettingsDialog, _LED = _ui_settings()
         dlg = SettingsDialog(self, on_changed=self._apply_settings)
         dlg.setModal(False)
         dlg.setWindowModality(Qt.NonModal)

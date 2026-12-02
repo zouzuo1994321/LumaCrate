@@ -145,6 +145,29 @@ DEFAULT_RECOMMEND = {
     # 用户大概率敲中文，而库里的标签/艺人名是日文原文 —— 打开后，
     # 输入词会先翻成日文候选，再各跑一遍模糊匹配，结果并进原有命中里。
     "guide_ja_translate": False,
+    # ---- v2.1.5 推荐算法六项升级（全部可关，默认开；关掉即回到 v2.1.4 行为）----
+    "exposure_debias": True,   # 曝光去偏：最近几轮推过的往下压，避免「推过的永远在推」
+    "profile_half_life": 180,  # 画像时间衰减半衰期（天）；0 = 关闭
+    "actor_confidence": True,  # 演员置信度：只收藏过 1 部的演员权重打折（防误触带偏）
+    "quality_prior": True,     # 质量乘性先验（片商 0~5 分 + 用户 0~10 分）
+    "cf_weight": 0.0,          # 协同项：本机播放热度。**默认关** —— 真机消融实测
+                               # （6374 部有播放记录）对同系列扎堆/头部演员集中度
+                               # 都没有正向收益（3.00 → 3.25 部），说明「播过的演员」
+                               # 与画像本身高度重合，加权只会放大同一个偏好。
+                               # 想试可在「工具 → 智能推荐」里打开（0~1）。
+    "struct_dedup": True,      # 多粒度结构去重（同系列 / 同演员，MMR 用）
+    # v2.1.7（反馈 39-4）：「智能推荐」页的「进阶设置」是否展开。
+    # 默认收起 —— 首屏只留「普通算法 / AI 算法」二选一，其余（范围与偏好 / 算法增强 /
+    # 向量编辑 / AI 引擎细节）都收进分割线下面，需要的人展开一次即可。
+    "advanced_open": False,
+}
+# ---------- v2.1.5：缩略图落盘缓存（工具 → 服务管理） ----------
+# 为什么值得做：海报多半在机械盘 / NAS 上，一张 4K 竖图解码 + 读盘实测 6~10ms，
+# 一屏 48 张卡 ≈ 300~700ms 全在主线程外排队。缓存一份 158×236 的 JPEG 后，
+# 读盘只剩 0.3ms（本地小文件）+ 解码 0.1ms。
+DEFAULT_THUMB = {
+    "enabled": True,        # 是否启用缓存（关掉 = 每次现解，回到旧行为）
+    "quality": "中",        # 高 / 中 / 低 —— 决定缓存图的最长边与 JPEG 质量
 }
 # 重复检测：exclude_multipart=True 时把「同一目录下的多份」当分片自动排除
 DEFAULT_DEDUPE = {"exclude_multipart": True, "min_confidence": "低",
@@ -187,6 +210,8 @@ DEFAULT_TAGOPT = {
     "overwrite": False,    # True = 中文替换原日语标签；False = 保留原文并另补一条中文
     "complete": True,      # 补全缺失标签（标题关键词 / 共现 / 片商 / 系列）
     "backup": True,        # 写入前把原 nfo 另存为 *.nfo.bak-<时间戳>
+    # v2.1.8（反馈 3）：「优化方式」整组收进「进阶设置」，默认折叠 —— 与智能推荐同构。
+    "advanced_open": False,
 }
 
 
@@ -359,6 +384,9 @@ SCRAPER_SOURCES = [
 
 DEFAULT_SCRAPER = {
     "enabled": False,            # 总开关（设置页保存后生效）
+    # v2.1.8（反馈 2）：「数据源」+「刮削策略」两组收进「进阶设置」，默认折叠。
+    # 这一页平时只用「开开关 + 点执行」，没人天天调数据源顺序。
+    "advanced_open": False,
     # 数据源优先级（自上而下依次尝试）。v1.43.0：追加 wikipedia / theporndb / javdb。
     "sources": ["avbase", "minnano", "wikipedia", "imdb", "javdb"],
     # v1.43.0：javdb 默认关闭 —— 全站 WAF，必须先开启「用内置浏览器抓取」并做站点验证，
@@ -447,6 +475,7 @@ class Settings:
         self.tagopt = dict(DEFAULT_TAGOPT)
         self.background = dict(DEFAULT_BACKGROUND)
         self.appearance = dict(DEFAULT_APPEARANCE)
+        self.thumb = dict(DEFAULT_THUMB)
         self.scraper = json.loads(json.dumps(DEFAULT_SCRAPER))
         self.load()
 
@@ -598,6 +627,12 @@ class Settings:
         # 别在这儿再写一份 `if code in ...`。
         import i18n as _i18n
         self.appearance["language"] = _i18n.normalize(self.appearance.get("language"))
+        # v2.1.5：缩略图缓存偏好（老配置没有这一段 → 保持默认开启 / 中档）
+        if isinstance(data.get("thumb"), dict):
+            for k, v in data["thumb"].items():
+                if k in DEFAULT_THUMB:
+                    self.thumb[k] = v
+        self._sanitize_thumb()
         if isinstance(data.get("scraper"), dict):
             self.scraper.update(data["scraper"])
             # 数据源优先级：只保留已知源，并补上缺失的已知源
@@ -710,6 +745,7 @@ class Settings:
                     "background": self.background,
                     "appearance": self.appearance,
                     "scraper": self.scraper,
+                    "thumb": self.thumb,                  # v2.1.5 缩略图缓存
                 }, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
@@ -984,6 +1020,33 @@ class Settings:
         elif _v is None:
             _v = False        # 键存在但写成 null → 当作「没设过」，回到默认（关）
         self.recommend["guide_ja_translate"] = bool(_v)
+        # v2.1.5：推荐六项升级。开关统一走「字符串按 ("", "0", "false", "no", "off")
+        # 判、null 当没设过」的归一化 —— 与上一行同一个坑，手改配置不能把 "0" 读成开。
+        for k in ("exposure_debias", "actor_confidence", "quality_prior",
+                  "struct_dedup"):
+            _v = self.recommend.get(k, True)
+            if isinstance(_v, str):
+                _v = _v.strip().lower() not in ("", "0", "false", "no", "off")
+            elif _v is None:
+                _v = True
+            self.recommend[k] = bool(_v)
+        _h = self.recommend.get("profile_half_life", 180)
+        if _h is None or (isinstance(_h, str) and not _h.strip()):
+            _h = 180
+        try:
+            _h = int(float(_h))
+        except (TypeError, ValueError):
+            _h = 180
+        # 上限 10 年：再长就等于「不衰减」，而 0 是显式关闭 —— 两者语义要能区分开。
+        self.recommend["profile_half_life"] = max(0, min(3650, _h))
+        _c = self.recommend.get("cf_weight", 0.0)
+        if _c is None or (isinstance(_c, str) and not _c.strip()):
+            _c = 0.0            # 键写成 null / 空串 → 当作「没设过」，回到默认（关）
+        try:
+            _c = float(_c)
+        except (TypeError, ValueError):
+            _c = 0.0
+        self.recommend["cf_weight"] = max(0.0, min(1.0, _c))
 
     # --------- v1.34.0（需求 1）：画像自动填充偏好 ---------
     AUTOFILL_DIMS = ("tag", "studio", "series", "actor", "director")
@@ -1042,7 +1105,7 @@ class Settings:
         if self.tagopt.get("scope") not in ("file", "folder", "library"):
             self.tagopt["scope"] = "file"
         self.tagopt["algo"] = "ai" if self.tagopt.get("algo") == "ai" else "normal"
-        for k in ("translate", "overwrite", "complete", "backup"):
+        for k in ("translate", "overwrite", "complete", "backup", "advanced_open"):
             self.tagopt[k] = bool(self.tagopt.get(k, DEFAULT_TAGOPT[k]))
         self.tagopt["path"] = str(self.tagopt.get("path") or "")[:500]
         self.tagopt["library"] = str(self.tagopt.get("library") or "")[:120]
@@ -1131,6 +1194,30 @@ class Settings:
         if language is not None:
             import i18n
             self.appearance["language"] = i18n.normalize(language)
+        self.save()
+
+    # ---------- v2.1.5：缩略图落盘缓存 ----------
+    THUMB_QUALITIES = ("高", "中", "低")
+
+    def _sanitize_thumb(self):
+        """收窄缩略图缓存偏好：enabled 归一成 bool、quality 必须落在三档内。"""
+        if not isinstance(getattr(self, "thumb", None), dict):
+            self.thumb = dict(DEFAULT_THUMB)
+        # ⚠ 老坑：`bool("0")` 是 True —— 手改坏的配置会把 "0" 读成「开」
+        _v = self.thumb.get("enabled", True)
+        if isinstance(_v, str):
+            _v = _v.strip().lower() not in ("", "0", "false", "no", "off")
+        elif _v is None:
+            _v = True
+        self.thumb["enabled"] = bool(_v)
+        q = str(self.thumb.get("quality") or "").strip()
+        self.thumb["quality"] = q if q in self.THUMB_QUALITIES else DEFAULT_THUMB["quality"]
+
+    def set_thumb(self, **kw):
+        for k, v in kw.items():
+            if k in DEFAULT_THUMB:
+                self.thumb[k] = v
+        self._sanitize_thumb()
         self.save()
 
     # v1.32.0（反馈 3）：界面语言读写

@@ -311,17 +311,36 @@ res["dedupe_verify_ck"] = center(dlg.dd_verify, dlg) if dlg.dd_verify else None
 # 页面上的按钮全部按属性取（不按文案匹配），文案改一个字就不会悄悄失配。
 dlg._show("标签优化")
 app.processEvents()
+# ★ v2.1.8（反馈 3）：「优化方式」整组收进「进阶设置」并**默认折叠**。
+#   所以：
+#     ① 主按钮（扫描/执行/清空）与路径/媒体库仍按**折叠态**量 —— 真机打开这一页
+#        就是折叠态，按展开态量出来的坐标会整体偏高；
+#     ② 两个算法单选在折叠体里，折叠态量的坐标是废数（实测两个都落在分割线上），
+#        单独在「展开后」量，并把分割线按钮本身也导出，真机要精确点单选得先点它。
 for _k, _attr in (("tagopt_scan_btn", "btn_to_scan"),
                   ("tagopt_run_btn", "btn_to_run"),
                   ("tagopt_clear_btn", "btn_to_clear"),
                   ("tagopt_path_edit", "to_path"),
-                  ("tagopt_lib_combo", "to_lib"),
-                  ("tagopt_ai_rb", "rb_to_ai"),
-                  ("tagopt_normal_rb", "rb_to_normal")):
+                  ("tagopt_lib_combo", "to_lib")):
     _w = getattr(dlg, _attr, None)
     res[_k] = center(_w, dlg) if _w is not None else None
     if _w is None:
         print(f"[警告] dlg.{_attr} 不存在，标签优化页可能没建出来")
+
+_adv_btn = getattr(dlg, "to_adv_btn", None)
+res["tagopt_adv_btn"] = center(_adv_btn, dlg) if _adv_btn is not None else None
+if _adv_btn is not None:
+    if dlg._to_adv_body.isHidden():
+        _adv_btn.click()
+        for _ in range(8):
+            app.processEvents()
+    for _k, _attr in (("tagopt_ai_rb", "rb_to_ai"),
+                      ("tagopt_normal_rb", "rb_to_normal")):
+        _w = getattr(dlg, _attr, None)
+        res[_k] = center(_w, dlg) if _w is not None else None
+    _adv_btn.click()                    # 收回，保持默认态
+    for _ in range(6):
+        app.processEvents()
 
 json.dump(res, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 print(json.dumps(res, ensure_ascii=False, indent=1))
